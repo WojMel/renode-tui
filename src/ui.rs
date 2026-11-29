@@ -350,8 +350,13 @@ fn render_status(app: &mut App, area: Rect, buf: &mut Buffer) {
         "SCROLL: ↑↓/PgUp/PgDn navigate, q/Esc/Enter exits ".to_owned()
     } else if app.prefix_pending {
         "PREFIX: ←→↑↓ focus, a/z group, %/\" split, x close, c tab, p commands, PgUp scroll, Esc cancels".to_owned()
-            .to_owned()
-            .to_owned()
+    } else if let Some(sticky) = &app.sticky {
+        let mode = match sticky {
+            crate::app::Sticky::Focus { .. } => "FOCUS (arrows)",
+            crate::app::Sticky::Move => "MOVE (Shift+arrows)",
+            crate::app::Sticky::Resize => "RESIZE (Ctrl+arrows)",
+        };
+        format!("{mode} │ Ctrl-B: prefix │ type: terminal │ Ctrl-C: quit ")
     } else {
         "Ctrl-B: prefix │ type: terminal │ Ctrl-C: quit ".to_owned()
     };

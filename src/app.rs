@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::num::NonZeroU16;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::DefaultTerminal;
@@ -123,6 +124,24 @@ pub struct Picker {
     pub loaded: bool,
 }
 
+/// How long plain arrows keep moving focus after a `Ctrl-B` + arrow
+/// (tmux-style repeat window) before normal operation resumes.
+/// Generous enough for discrete human-paced keypresses; each chained arrow
+/// refreshes the window, so continuous navigation never times out mid-flow.
+const FOCUS_CHAIN_WINDOW: Duration = Duration::from_millis(1000);
+
+/// Sticky follow-up mode after a `Ctrl-B` navigation command.
+///
+/// - `Focus`: plain arrows keep moving focus until the deadline passes.
+/// - `Move`: `Shift`+arrows keep moving until a non-Shift arrow arrives.
+/// - `Resize`: `Ctrl`+arrows keep resizing until a non-Ctrl arrow arrives.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Sticky {
+    Focus { until: Instant },
+    Move,
+    Resize,
+}
+
 /// Top-level UI state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -175,6 +194,8 @@ pub struct App {
     pub palette: Option<PaletteState>,
     /// `Ctrl-B` prefix armed: the next key selects a tmux-style command.
     pub prefix_pending: bool,
+    /// Sticky follow-up mode for chained movement/resizing (see [`Sticky`]).
+    pub(crate) sticky: Option<Sticky>,
     /// Last rendered terminal area, used for mouse hit-testing.
     pub last_area: Rect,
     /// Live `/proxy` session (kept alive + used for terminal resizes).
@@ -203,6 +224,7 @@ impl Default for App {
             picker_flow: None,
             palette: None,
             prefix_pending: false,
+            sticky: None,
             last_area: Rect::default(),
             client: None,
             events: EventHandler::new(),
@@ -272,6 +294,12 @@ impl App {
     /// Handles the tick event of the terminal.
     pub fn tick(&mut self) {
         self.spinner = self.spinner.wrapping_add(1);
+        // Let an expired focus-chain window lapse so the status bar is honest.
+        if let Some(Sticky::Focus { until }) = self.sticky
+            && Instant::now() >= until
+        {
+            self.sticky = None;
+        }
     }
 
     /// Handles the key events and updates the state of [`App`].
@@ -756,7 +784,15 @@ impl App {
         if key_event.code == KeyCode::Char('b')
             && key_event.modifiers.contains(KeyModifiers::CONTROL)
         {
+            // Ctrl-B always wins: it cancels sticky modes and arms a prefix.
+            // (When a prefix is already armed this branch is unreachable, so
+            // a doubled Ctrl-B still dispatches as the literal ^B command.)
+            self.sticky = None;
             self.prefix_pending = true;
+            return;
+        }
+        // Sticky follow-up modes chain movement/resizing without re-arming.
+        if self.handle_sticky_key(key_event) {
             return;
         }
         // A selected group captures everything except navigation: Esc
@@ -792,6 +828,9 @@ impl App {
     }
 
     /// Handles the key after a `Ctrl-B` prefix (tmux-style window commands).
+    ///
+    /// Navigation commands arm a sticky follow-up mode so the motion can be
+    /// chained without re-arming the prefix (see [`Sticky`]).
     fn handle_prefix_key(&mut self, key_event: KeyEvent) {
         // Ctrl+arrows move the nearest border in that direction.
         if key_event.modifiers.contains(KeyModifiers::CONTROL) {
@@ -804,6 +843,7 @@ impl App {
             };
             if let Some(dir) = dir {
                 self.wm.resize_focused(dir, RESIZE_STEP);
+                self.sticky = Some(Sticky::Resize);
                 return;
             }
         }
@@ -819,6 +859,7 @@ impl App {
             };
             if let Some(dir) = dir {
                 self.wm.move_focused(dir);
+                self.sticky = Some(Sticky::Move);
                 return;
             }
         }
@@ -835,15 +876,19 @@ impl App {
             }
             KeyCode::Left => {
                 self.wm.focus_direction(NavDir::Left);
+                self.arm_focus_chain();
             }
             KeyCode::Right => {
                 self.wm.focus_direction(NavDir::Right);
+                self.arm_focus_chain();
             }
             KeyCode::Up => {
                 self.wm.focus_direction(NavDir::Up);
+                self.arm_focus_chain();
             }
             KeyCode::Down => {
                 self.wm.focus_direction(NavDir::Down);
+                self.arm_focus_chain();
             }
             // Next pane, cycling through the active tab.
             KeyCode::Char('o') => self.focus_next_pane(),
@@ -891,6 +936,80 @@ impl App {
         }
     }
 
+    /// Arms the focus-chain window: plain arrows keep moving focus for
+    /// [`FOCUS_CHAIN_WINDOW`] after this keypress.
+    fn arm_focus_chain(&mut self) {
+        self.sticky = Some(Sticky::Focus {
+            until: Instant::now() + FOCUS_CHAIN_WINDOW,
+        });
+    }
+
+    /// Handles a key while a sticky follow-up mode is armed.
+    ///
+    /// Returns `true` when the key was consumed by the mode. Anything else
+    /// clears the mode so the key falls through to normal handling.
+    fn handle_sticky_key(&mut self, key_event: KeyEvent) -> bool {
+        match self.sticky {
+            Some(Sticky::Focus { until }) => {
+                if Instant::now() >= until {
+                    self.sticky = None;
+                    return false;
+                }
+                match arrow_kind(&key_event) {
+                    ArrowKind::Plain(dir) => {
+                        self.wm.focus_direction(dir);
+                        self.arm_focus_chain();
+                        true
+                    }
+                    ArrowKind::Shifted(dir) => {
+                        self.sticky = Some(Sticky::Move);
+                        self.wm.move_focused(dir);
+                        true
+                    }
+                    ArrowKind::Controlled(dir) => {
+                        self.sticky = Some(Sticky::Resize);
+                        self.wm.resize_focused(dir, RESIZE_STEP);
+                        true
+                    }
+                    ArrowKind::None => {
+                        self.sticky = None;
+                        false
+                    }
+                }
+            }
+            Some(Sticky::Move) => match arrow_kind(&key_event) {
+                ArrowKind::Shifted(dir) => {
+                    self.wm.move_focused(dir);
+                    true
+                }
+                ArrowKind::Controlled(dir) => {
+                    self.sticky = Some(Sticky::Resize);
+                    self.wm.resize_focused(dir, RESIZE_STEP);
+                    true
+                }
+                _ => {
+                    self.sticky = None;
+                    false
+                }
+            },
+            Some(Sticky::Resize) => match arrow_kind(&key_event) {
+                ArrowKind::Controlled(dir) => {
+                    self.wm.resize_focused(dir, RESIZE_STEP);
+                    true
+                }
+                ArrowKind::Shifted(dir) => {
+                    self.sticky = Some(Sticky::Move);
+                    self.wm.move_focused(dir);
+                    true
+                }
+                _ => {
+                    self.sticky = None;
+                    false
+                }
+            },
+            None => false,
+        }
+    }
     /// Focuses the next pane, cycling through the active tab.
     fn focus_next_pane(&mut self) {
         let panes = self.wm.active_tab().panes();
@@ -1098,11 +1217,13 @@ impl App {
         }
     }
 
-    /// Focuses a pane; switching panes leaves keyboard scrollback mode.
+    /// Focuses a pane; switching panes leaves keyboard scrollback mode
+    /// and cancels sticky chaining.
     fn focus_pane(&mut self, pane: PaneId) {
         if self.wm.focused() != pane {
             self.wm.focus_pane(pane);
             self.scroll_mode = false;
+            self.sticky = None;
         }
     }
 
@@ -1192,6 +1313,37 @@ impl App {
             .nth(1)
             .map_or(self.url_input.len(), |(index, _)| start + index);
         self.url_input.drain(start..end);
+    }
+}
+
+/// Arrow-key classification for sticky chaining: plain arrows move focus,
+/// `Shift`+arrows move panes, `Ctrl`+arrows resize. Anything else (including
+/// `Alt` combinations) is not part of chaining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrowKind {
+    Plain(NavDir),
+    Shifted(NavDir),
+    Controlled(NavDir),
+    None,
+}
+
+fn arrow_kind(key_event: &KeyEvent) -> ArrowKind {
+    let dir = match key_event.code {
+        KeyCode::Left => NavDir::Left,
+        KeyCode::Right => NavDir::Right,
+        KeyCode::Up => NavDir::Up,
+        KeyCode::Down => NavDir::Down,
+        _ => return ArrowKind::None,
+    };
+    let mods = key_event.modifiers;
+    if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::SHIFT) {
+        ArrowKind::Controlled(dir)
+    } else if mods.contains(KeyModifiers::SHIFT) && !mods.contains(KeyModifiers::CONTROL) {
+        ArrowKind::Shifted(dir)
+    } else if mods.is_empty() {
+        ArrowKind::Plain(dir)
+    } else {
+        ArrowKind::None
     }
 }
 
@@ -1378,6 +1530,86 @@ mod tests {
 
     fn ctrl_b() -> KeyEvent {
         KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+    }
+
+    fn shift(key: KeyCode) -> KeyEvent {
+        KeyEvent::new(key, KeyModifiers::SHIFT)
+    }
+
+    fn ctrl(key: KeyCode) -> KeyEvent {
+        KeyEvent::new(key, KeyModifiers::CONTROL)
+    }
+
+    #[tokio::test]
+    async fn sticky_focus_chains_within_timeout() {
+        let (mut app, _rx) = two_pane_app();
+        // Ctrl-B Right moves focus and arms the 0.2s chain window.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Right));
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Focus { .. })));
+        // A plain arrow inside the window keeps moving focus...
+        app.handle_key_events(key(KeyCode::Left));
+        assert_eq!(
+            app.wm.focused(),
+            app.panes
+                .iter()
+                .find_map(|(id, view)| { (view.kind == PaneKind::Monitor).then_some(*id) })
+                .unwrap()
+        );
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Focus { .. })));
+        // ...while Ctrl-B cancels the chain and arms a fresh prefix.
+        app.handle_key_events(ctrl_b());
+        assert!(app.sticky.is_none());
+        assert!(app.prefix_pending);
+    }
+
+    #[tokio::test]
+    async fn sticky_focus_expires_back_to_terminal() {
+        let (mut app, mut monitor_rx) = two_pane_app();
+        // Ctrl-B Left with no left neighbor keeps focus but arms the chain.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Left));
+        assert!(app.sticky.is_some());
+        // Simulate the timeout lapsing (avoids a real sleep in tests).
+        app.sticky = Some(Sticky::Focus {
+            until: Instant::now() - Duration::from_secs(1),
+        });
+        // Past the window, arrows go to the terminal again.
+        app.handle_key_events(key(KeyCode::Left));
+        assert!(app.sticky.is_none());
+        assert_eq!(monitor_rx.try_recv(), Ok("\x1b[D".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn sticky_move_chains_while_shift_held() {
+        let (mut app, _rx) = two_pane_app();
+        let left = app.wm.focused();
+        // Ctrl-B Shift+Right swaps and arms move mode.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(shift(KeyCode::Right));
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Move)));
+        // Shift+Left swaps back; the mode stays armed.
+        app.handle_key_events(shift(KeyCode::Left));
+        assert_eq!(app.wm.focused(), left);
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Move)));
+        // A plain arrow ends the chain (and goes to the terminal).
+        app.handle_key_events(key(KeyCode::Left));
+        assert!(app.sticky.is_none());
+    }
+
+    #[tokio::test]
+    async fn sticky_modes_chain_into_each_other() {
+        let (mut app, _rx) = two_pane_app();
+        // Move mode…
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(shift(KeyCode::Right));
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Move)));
+        // …Ctrl+arrows switch straight into resize mode…
+        app.handle_key_events(ctrl(KeyCode::Right));
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Resize)));
+        // …and Shift+arrows switch back to move mode.
+        app.handle_key_events(shift(KeyCode::Left));
+        assert!(matches!(app.sticky, Some(crate::app::Sticky::Move)));
     }
 
     /// Recomputes layout like the main loop does before every frame.

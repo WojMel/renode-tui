@@ -57,7 +57,9 @@ descend back (split panes show a yellow border when their group is selected),
 new/close tab, `p` opens a command palette (fuzzy search over commands
 including UART connect), `Shift`+arrows moves panes/groups i3-style (swap,
 relocate into nested splits, or bubble out at edges), `Ctrl`+arrows resizes
-borders, `Ctrl-B PgUp` enters scrollback mode
+borders — navigation repeats without re-arming while its modifier is held
+(`Shift` = move, `Ctrl` = resize; plain arrows keep moving focus for 1s),
+`Ctrl-B PgUp` enters scrollback mode
 (`↑↓/PgUp/PgDn` navigate, `q`/`Esc` exits), mouse click focuses and the wheel
 scrolls, keystrokes go straight to the focused terminal
 (xterm sequences: arrows/Home/End, `Ctrl+letter`, F-keys), `Ctrl-C` quits.
