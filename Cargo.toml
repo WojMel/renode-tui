@@ -1,3 +1,6 @@
+[workspace]
+members = ["renode-ws-api-rs"]
+
 [package]
 name = "renode-tui"
 version = "0.1.0"

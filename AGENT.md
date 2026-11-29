@@ -35,6 +35,7 @@ renode-tui/
     app.rs     # App state + main loop (currently ratatui template: counter demo)
     event.rs   # EventHandler: Tick (30 FPS) + Crossterm + App events via mpsc
     ui.rs      # impl Widget for &App (currently template placeholder)
+  renode-ws-api-rs/  # ws-api client lib (proxy session + monitor/logs streams)
   Cargo.toml / Cargo.lock
   renode/      # SUBMODULE — read-only reference (C# server, TS client, Svelte UI)
   .github/workflows/ci.yml  # cargo fmt --check, clippy, docs
@@ -179,7 +180,8 @@ Types/conversions in `renode/ws-api/ts/src/sensor.ts` (port the scaling!):
     `base64`, `flate2` (video `deflate-raw` inflate), `thiserror`/`color-eyre`.
     Check `Cargo.lock`-era versions; prefer what is already cached.
   - Structure suggestion: `src/ws/{client.rs, actions.rs, events.rs, schema.rs, sensors.rs, video.rs}`.
-    Keep protocol version as a const (`1.11.0`) and enforce the semver rule on every response.
+    The `renode-ws-api-rs` package version tracks the protocol major.minor
+    (`PROTOCOL_VERSION` comes from `CARGO_PKG_VERSION`); enforce the semver rule on every response.
   - Request path: `HashMap<u32, oneshot::Sender>` + atomic `id`, per-request `tokio::time::timeout`.
     Read loop splits `id`-responses vs `event`-messages (same as `onData` in TS).
   - Streaming endpoints: separate lightweight WS connections with text/binary handling;
