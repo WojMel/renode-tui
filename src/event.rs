@@ -31,10 +31,10 @@ pub enum Event {
 pub enum AppEvent {
     /// Quit the application.
     Quit,
-    /// One line of output from the `/monitor` stream.
-    MonitorLine(String),
-    /// One line of output from the `/logs` stream.
-    LogsLine(String),
+    /// One chunk of raw output from the `/monitor` stream.
+    MonitorData(String),
+    /// One chunk of raw output from the `/logs` stream.
+    LogsData(String),
     /// The proxy session and streams are ready.
     Connected {
         /// Connect generation; stale attempts are ignored.
@@ -82,6 +82,14 @@ impl EventHandler {
             .recv()
             .await
             .ok_or_eyre("Failed to receive event")
+    }
+
+    /// Receives an event without blocking, or `None` if the queue is empty.
+    ///
+    /// Used to drain bursts (e.g. a flood of terminal output) so they render
+    /// in a single frame instead of one frame per chunk.
+    pub fn try_next(&mut self) -> Option<Event> {
+        self.receiver.try_recv().ok()
     }
 
     /// Queue an app event to be sent to the event receiver.
@@ -150,5 +158,21 @@ impl EventTask {
         // Ignores the result because shutting down the app drops the receiver, which causes the send
         // operation to fail. This is expected behavior and should not panic.
         let _ = self.sender.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn try_next_drains_queued_events_without_blocking() {
+        let mut handler = EventHandler::new();
+        assert!(handler.try_next().is_none());
+        handler.send(AppEvent::Quit);
+        handler.send(AppEvent::Quit);
+        assert!(handler.try_next().is_some());
+        assert!(handler.try_next().is_some());
+        assert!(handler.try_next().is_none());
     }
 }

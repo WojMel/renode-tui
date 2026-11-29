@@ -1,10 +1,8 @@
-use std::collections::VecDeque;
-
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, BorderType, Paragraph, Widget, Wrap},
 };
 
@@ -22,6 +20,27 @@ impl Widget for &App {
             Screen::Error => render_error(self, area, buf),
         }
     }
+}
+
+/// Outer areas of the Monitor (left) and Logs (right) panes.
+pub fn pane_areas(area: Rect) -> (Rect, Rect) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(area);
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(outer[0]);
+    (panes[0], panes[1])
+}
+
+/// Usable terminal size (cols, rows) inside a bordered pane area.
+pub fn inner_size(area: Rect) -> (u16, u16) {
+    (
+        area.width.saturating_sub(2).max(1),
+        area.height.saturating_sub(2).max(1),
+    )
 }
 
 fn render_prompt(app: &App, area: Rect, buf: &mut Buffer) {
@@ -114,111 +133,120 @@ fn render_error(app: &App, area: Rect, buf: &mut Buffer) {
 }
 
 fn render_main(app: &App, area: Rect, buf: &mut Buffer) {
-    let outer = Layout::default()
+    let (monitor_area, logs_area) = pane_areas(area);
+    let status_area = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(area);
+        .split(area)[1];
 
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(outer[0]);
-
-    render_monitor(app, panes[0], buf);
-    render_logs(app, panes[1], buf);
-    render_status(app, outer[1], buf);
-}
-
-fn render_monitor(app: &App, area: Rect, buf: &mut Buffer) {
-    let focused = app.focus == Pane::Monitor;
-    let border = if focused {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
-        .split(area);
-
-    let output_height = chunks[0].height.saturating_sub(2) as usize;
-    let output = Paragraph::new(Text::from(visible(
-        &app.monitor_lines,
-        app.monitor_scroll,
-        output_height,
-    )))
-    .block(
-        Block::bordered()
-            .title(" Monitor ")
-            .border_type(BorderType::Rounded)
-            .border_style(border),
-    )
-    .wrap(Wrap { trim: false });
-    output.render(chunks[0], buf);
-
-    let input = Paragraph::new(app.monitor_input.as_str()).block(
-        Block::bordered()
-            .title(if focused {
-                " Input (Enter to send) "
-            } else {
-                " Input "
-            })
-            .border_type(BorderType::Rounded)
-            .border_style(border),
+    render_terminal(
+        app.monitor.screen(),
+        " Monitor ",
+        app.focus == Pane::Monitor,
+        true,
+        monitor_area,
+        buf,
     );
-    input.render(chunks[1], buf);
-}
+    render_terminal(
+        app.logs.screen(),
+        " Renode Logs ",
+        app.focus == Pane::Logs,
+        false,
+        logs_area,
+        buf,
+    );
 
-fn render_logs(app: &App, area: Rect, buf: &mut Buffer) {
-    let focused = app.focus == Pane::Logs;
-    let border = if focused {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let output_height = area.height.saturating_sub(2) as usize;
-    let output = Paragraph::new(Text::from(visible(
-        &app.logs_lines,
-        app.logs_scroll,
-        output_height,
-    )))
-    .block(
-        Block::bordered()
-            .title(" Renode Logs ")
-            .border_type(BorderType::Rounded)
-            .border_style(border),
-    )
-    .wrap(Wrap { trim: false });
-    output.render(area, buf);
-}
-
-fn render_status(app: &App, area: Rect, buf: &mut Buffer) {
     let focus = match app.focus {
         Pane::Monitor => "Monitor",
         Pane::Logs => "Logs",
     };
-    let status = Paragraph::new(format!(
-        " {} │ focus: {focus} │ Tab: switch pane │ ↑↓/PgUp/PgDn: scroll │ Enter: send │ Ctrl-C: quit ",
-        app.pending_url
-    ))
-    .style(Style::default().fg(Color::DarkGray));
-    status.render(area, buf);
+    let hints = if app.scroll_mode {
+        "SCROLL: ↑↓/PgUp/PgDn navigate, q/Esc/Enter exits ".to_owned()
+    } else if app.prefix_pending {
+        "PREFIX: ←/→/o/1/2 select pane, PgUp scrolls, Ctrl-B sends ^B, Esc cancels ".to_owned()
+    } else {
+        "Ctrl-B: prefix │ type: terminal │ Ctrl-C: quit ".to_owned()
+    };
+    let status = Paragraph::new(format!(" {} │ focus: {focus} │ {hints}", app.pending_url))
+        .style(Style::default().fg(Color::DarkGray));
+    status.render(status_area, buf);
 }
 
-/// Returns the lines visible in a pane of `height` rows with `scroll` lines
-/// of backscroll (`0` follows the newest output).
-fn visible(lines: &VecDeque<String>, scroll: usize, height: usize) -> Vec<Line<'_>> {
-    if height == 0 || lines.is_empty() {
-        return Vec::new();
+/// Renders one terminal pane; `editable` panes show the cursor when focused.
+fn render_terminal(
+    screen: &vt100::Screen,
+    title: &str,
+    focused: bool,
+    editable: bool,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let border = if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let block = Block::bordered()
+        .title(title)
+        .border_type(BorderType::Rounded)
+        .border_style(border);
+    let inner = block.inner(area);
+    block.render(area, buf);
+
+    for row in 0..inner.height {
+        for col in 0..inner.width {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            // Wide characters occupy two cells; the continuation carries no content.
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut style = Style::default()
+                .fg(vt_color(cell.fgcolor()))
+                .bg(vt_color(cell.bgcolor()));
+            if cell.bold() {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if cell.dim() {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            if cell.italic() {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            if cell.underline() {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            if cell.inverse() {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            let symbol = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
+            buf[(inner.x + col, inner.y + row)]
+                .set_symbol(symbol)
+                .set_style(style);
+        }
     }
-    let scroll = scroll.min(lines.len());
-    let bottom = lines.len() - scroll;
-    let top = bottom.saturating_sub(height);
-    lines
-        .range(top..bottom)
-        .map(String::as_str)
-        .map(Line::from)
-        .collect()
+
+    if editable && focused && !screen.hide_cursor() {
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        if cursor_row < inner.height && cursor_col < inner.width {
+            let cell = &mut buf[(inner.x + cursor_col, inner.y + cursor_row)];
+            cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+        }
+    }
+}
+
+/// Maps terminal palette colors onto ratatui colors.
+fn vt_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
 }
 
 /// Centers a popup of `width` columns by `height` rows.

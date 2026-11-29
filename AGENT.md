@@ -41,10 +41,14 @@ renode-tui/
   .github/workflows/ci.yml  # cargo fmt --check, clippy, docs
 ```
 
-`src/` implements the connection prompt plus side-by-side Monitor (interactive)
-and Renode Logs (read-only) panes, backed by `renode-ws-api-rs`.
-Key bindings: `Tab` switches pane, `↑↓/PgUp/PgDn` scrolls, `Enter` sends,
-`Ctrl-C` quits.
+`src/` implements the connection prompt plus side-by-side Monitor (interactive
+terminal) and Renode Logs (read-only terminal) panes, backed by `renode-ws-api-rs`
+(`vt100` parsers + cell rendering in `ui.rs`).
+Key bindings: `Ctrl-B` prefix then `←/→`/`o`/`1`/`2` switches pane (tmux-style,
+so terminals never lose keys), `Ctrl-B PgUp` enters scrollback mode
+(`↑↓/PgUp/PgDn` navigate, `q`/`Esc` exits), mouse click focuses and the wheel
+scrolls, keystrokes go straight to the Monitor terminal
+(xterm sequences: arrows/Home/End, `Ctrl+letter`, F-keys), `Ctrl-C` quits.
 
 ## ws-api protocol reference (reimplement in Rust)
 
