@@ -32,9 +32,9 @@ It speaks Renode's [ws-api protocol](https://github.com/antmicro/renode-ws-api) 
 renode-tui/
   src/
     main.rs    # #[tokio::main], ratatui::init(), App::new().run()
-    app.rs     # App state machine (Prompt -> Connecting -> Main/Error) + Monitor/Logs pumps
+    app.rs     # App state machine (Prompt -> Connecting -> Main/Error) + per-pane pumps
     event.rs   # EventHandler: Tick (30 FPS) + Crossterm + App events via mpsc
-    ui.rs      # impl Widget for &App (connection prompt, Monitor + Logs panes)
+    ui.rs      # impl Widget for &App (connection prompt, tab bar, tiled panes)
   renode-tui-wm/  # tabbed tiling window manager (split tree + tabs + focus)
   renode-ws-api-rs/  # ws-api client lib (proxy session + monitor/logs streams)
   Cargo.toml / Cargo.lock
@@ -42,11 +42,16 @@ renode-tui/
   .github/workflows/ci.yml  # cargo fmt --check, clippy, docs
 ```
 
-`src/` implements the connection prompt plus side-by-side Monitor (interactive
-terminal) and Renode Logs (read-only terminal) panes, backed by `renode-ws-api-rs`
+`src/` implements the connection prompt plus a tabbed tiling workspace backed by
+`renode-tui-wm` (split tree + tabs + focus) and `renode-ws-api-rs`
 (`vt100` parsers + cell rendering in `ui.rs`).
-Key bindings: `Ctrl-B` prefix then `←/→`/`o`/`1`/`2` switches pane (tmux-style,
-so terminals never lose keys), `Ctrl-B PgUp` enters scrollback mode
+Terminal state lives in shared backends (one connection, parser, and
+scrollback per endpoint kind); panes are views onto a backend, so splits
+show full history instantly and closing a pane never drops history.
+Each pane keeps its own scrollback viewport into the shared buffer.
+Key bindings: `Ctrl-B` prefix then `←/→/↑/↓`/`o`/`1`-`9` switches pane/tab
+(tmux-style, so terminals never lose keys), `%`/`"` splits, `x` closes a pane,
+`c`/`&` new/close tab, `Ctrl-B PgUp` enters scrollback mode
 (`↑↓/PgUp/PgDn` navigate, `q`/`Esc` exits), mouse click focuses and the wheel
 scrolls, keystrokes go straight to the Monitor terminal
 (xterm sequences: arrows/Home/End, `Ctrl+letter`, F-keys), `Ctrl-C` quits.

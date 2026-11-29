@@ -1,26 +1,93 @@
+use std::collections::HashMap;
 use std::num::NonZeroU16;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::DefaultTerminal;
-use ratatui::layout::Rect;
-use renode_ws_api_rs::{RawSocket, WsApiClient, open_logs, open_monitor};
+use ratatui::layout::{Direction, Rect};
+use renode_tui_wm::{CloseOutcome, NavDir, PaneId, WindowManager};
+use renode_ws_api_rs::{RawSocket, WsApiClient, open_stream};
 use tokio::sync::mpsc;
 
 use crate::event::{AppEvent, Event, EventHandler};
 
 /// Default server root offered in the connection prompt.
 const DEFAULT_URL: &str = "ws://localhost:21234";
-/// Lines of scrollback kept per terminal.
+/// Lines of scrollback kept per terminal backend.
 const SCROLLBACK: usize = 2000;
 /// Parser size before the first layout pass measures the panes.
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
+/// Lines scrolled per mouse wheel notch.
+const WHEEL_LINES: usize = 3;
+/// Border move per resize key press, as a fraction of the split.
+const RESIZE_STEP: f32 = 0.05;
 
-/// Which pane receives keystrokes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
+/// Kind of terminal pane. Panes are views onto a shared backend of the same
+/// kind; new kinds (UART, CAN, sensors, …) plug in here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneKind {
     Monitor,
     Logs,
+}
+
+impl PaneKind {
+    /// Streaming endpoint serving this kind.
+    fn endpoint(self) -> &'static str {
+        match self {
+            PaneKind::Monitor => "/monitor",
+            PaneKind::Logs => "/logs",
+        }
+    }
+
+    /// Pane title shown in its border.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            PaneKind::Monitor => " Monitor ",
+            PaneKind::Logs => " Renode Logs ",
+        }
+    }
+
+    /// Short name for the status bar.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PaneKind::Monitor => "Monitor",
+            PaneKind::Logs => "Logs",
+        }
+    }
+
+    /// Whether keystrokes are forwarded to the remote end.
+    pub(crate) fn is_interactive(self) -> bool {
+        matches!(self, PaneKind::Monitor)
+    }
+}
+
+/// Shared terminal backend: one connection and one parser per endpoint
+/// kind. Panes are views onto a backend, so a newly split pane shows the
+/// full history immediately. Each pane keeps its own viewport offset into
+/// the shared scrollback (applied at render time).
+pub(crate) struct Backend {
+    pub(crate) parser: vt100::Parser,
+    pub(crate) size: (u16, u16),
+    pub(crate) tx: mpsc::UnboundedSender<String>,
+}
+
+impl Backend {
+    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            parser: vt100::Parser::new(nonzero(DEFAULT_ROWS), nonzero(DEFAULT_COLS), SCROLLBACK),
+            size: (DEFAULT_COLS, DEFAULT_ROWS),
+            tx,
+        }
+    }
+}
+
+/// One pane: a view onto a shared backend with its own scrollback offset.
+/// `0` follows live output; anything else pins the view while new output
+/// keeps accumulating behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PaneView {
+    pub(crate) kind: PaneKind,
+    pub(crate) view_offset: usize,
 }
 
 /// Top-level UI state.
@@ -30,7 +97,7 @@ pub enum Screen {
     Prompt,
     /// Connection attempt in flight.
     Connecting,
-    /// Monitor + Logs panes.
+    /// Tiled terminal panes.
     Main,
     /// Connection/stream failure with retry.
     Error,
@@ -56,27 +123,19 @@ pub struct App {
     pub error_message: String,
     /// Spinner frame for [`Screen::Connecting`].
     pub spinner: usize,
-    /// Monitor terminal state, fed from the `/monitor` stream.
-    pub monitor: vt100::Parser,
-    /// Logs terminal state, fed from the `/logs` stream (read-only).
-    pub logs: vt100::Parser,
-    /// Last applied `/monitor` pane size (cols, rows).
-    pub monitor_size: (u16, u16),
-    /// Last applied `/logs` pane size (cols, rows).
-    pub logs_size: (u16, u16),
-    /// Focused pane.
-    pub focus: Pane,
+    /// Tabs, splits, focus, and geometry.
+    pub wm: WindowManager,
+    /// Pane views by id; each points at a shared backend by kind.
+    pub(crate) panes: HashMap<PaneId, PaneView>,
+    /// Shared backends by kind (one connection + scrollback each).
+    pub(crate) backends: HashMap<PaneKind, Backend>,
+    /// Counter for naming new tabs.
+    pub tab_seq: u64,
     /// Keyboard scrollback mode (entered with `Ctrl-B PgUp`): navigation
     /// keys scroll the focused pane instead of reaching the terminal.
     pub scroll_mode: bool,
     /// `Ctrl-B` prefix armed: the next key selects a tmux-style command.
     pub prefix_pending: bool,
-    /// Scrollback offset for the Monitor pane (`0` follows live output).
-    pub monitor_scrollback: usize,
-    /// Scrollback offset for the Logs pane (`0` follows live output).
-    pub logs_scrollback: usize,
-    /// Sends keystrokes to the `/monitor` pump task.
-    pub monitor_tx: Option<mpsc::UnboundedSender<String>>,
     /// Last rendered terminal area, used for mouse hit-testing.
     pub last_area: Rect,
     /// Live `/proxy` session (kept alive + used for terminal resizes).
@@ -96,16 +155,12 @@ impl Default for App {
             generation: 0,
             error_message: String::new(),
             spinner: 0,
-            monitor: vt100::Parser::new(nonzero(DEFAULT_ROWS), nonzero(DEFAULT_COLS), SCROLLBACK),
-            logs: vt100::Parser::new(nonzero(DEFAULT_ROWS), nonzero(DEFAULT_COLS), SCROLLBACK),
-            monitor_size: (DEFAULT_COLS, DEFAULT_ROWS),
-            logs_size: (DEFAULT_COLS, DEFAULT_ROWS),
-            focus: Pane::Monitor,
+            wm: WindowManager::new(),
+            panes: HashMap::new(),
+            backends: HashMap::new(),
+            tab_seq: 1,
             scroll_mode: false,
             prefix_pending: false,
-            monitor_scrollback: 0,
-            logs_scrollback: 0,
-            monitor_tx: None,
             last_area: Rect::default(),
             client: None,
             events: EventHandler::new(),
@@ -129,7 +184,7 @@ impl App {
             if let Ok(size) = terminal.size() {
                 let area = Rect::new(0, 0, size.width, size.height);
                 self.last_area = area;
-                self.sync_terminal_sizes(area);
+                self.sync_backends(area);
             }
             // Wait for at least one event, then drain everything already
             // queued so a burst of terminal output paints in one frame.
@@ -141,7 +196,7 @@ impl App {
                     None => break,
                 }
             }
-            terminal.draw(|frame| frame.render_widget(&self, frame.area()))?;
+            terminal.draw(|frame| frame.render_widget(&mut self, frame.area()))?;
         }
         Ok(())
     }
@@ -195,51 +250,46 @@ impl App {
         }
     }
 
-    /// Resizes both terminal parsers to their current pane areas and forwards
-    /// the new sizes to Renode. No-op unless something changed.
-    fn sync_terminal_sizes(&mut self, area: Rect) {
+    /// Sizes every backend to the largest visible pane showing it and
+    /// forwards the new sizes to Renode. No-op for unchanged backends.
+    fn sync_backends(&mut self, area: Rect) {
         if self.screen != Screen::Main {
             return;
         }
-        let (monitor_area, logs_area) = crate::ui::pane_areas(area);
+        let layout = crate::ui::main_layout(area);
+        // Largest visible extent per backend kind.
+        let mut extents: HashMap<PaneKind, (u16, u16)> = HashMap::new();
+        for (id, rect) in self.wm.layout(layout.panes) {
+            if let Some(kind) = self.panes.get(&id).map(|view| view.kind) {
+                let size = crate::ui::inner_size(rect);
+                extents
+                    .entry(kind)
+                    .and_modify(|max| {
+                        max.0 = max.0.max(size.0);
+                        max.1 = max.1.max(size.1);
+                    })
+                    .or_insert(size);
+            }
+        }
         // Clone first so the async task doesn't hold a borrow.
         let client = self.client.clone();
-        Self::sync_pane(
-            &mut self.monitor,
-            &mut self.monitor_size,
-            crate::ui::inner_size(monitor_area),
-            "/monitor",
-            client.clone(),
-        );
-        Self::sync_pane(
-            &mut self.logs,
-            &mut self.logs_size,
-            crate::ui::inner_size(logs_area),
-            "/logs",
-            client,
-        );
-    }
-
-    /// Applies `size` to one parser and notifies the server on change.
-    fn sync_pane(
-        parser: &mut vt100::Parser,
-        applied: &mut (u16, u16),
-        size: (u16, u16),
-        endpoint: &str,
-        client: Option<WsApiClient>,
-    ) {
-        if *applied == size {
-            return;
-        }
-        *applied = size;
-        parser.set_size(nonzero(size.1), nonzero(size.0));
-        if let Some(client) = client {
-            let endpoint = endpoint.to_owned();
-            tokio::spawn(async move {
-                let _ = client
-                    .resize_terminal(&endpoint, u32::from(size.0), u32::from(size.1))
-                    .await;
-            });
+        for (kind, size) in extents {
+            let Some(backend) = self.backends.get_mut(&kind) else {
+                continue;
+            };
+            if backend.size == size {
+                continue;
+            }
+            backend.size = size;
+            backend.parser.set_size(nonzero(size.1), nonzero(size.0));
+            if let Some(client) = client.clone() {
+                let endpoint = kind.endpoint();
+                tokio::spawn(async move {
+                    let _ = client
+                        .resize_terminal(endpoint, u32::from(size.0), u32::from(size.1))
+                        .await;
+                });
+            }
         }
     }
 
@@ -247,34 +297,69 @@ impl App {
     fn handle_app_event(&mut self, app_event: AppEvent) {
         match app_event {
             AppEvent::Quit => self.quit(),
-            AppEvent::MonitorData(chunk) => {
-                feed(
-                    &mut self.monitor,
-                    &mut self.monitor_scrollback,
-                    chunk.as_bytes(),
-                );
-            }
-            AppEvent::LogsData(chunk) => {
-                feed(&mut self.logs, &mut self.logs_scrollback, chunk.as_bytes());
+            AppEvent::TermData { backend, chunk } => {
+                if let Some(state) = self.backends.get_mut(&backend) {
+                    // Normalize the global position, process once, then hold
+                    // every pinned view stable (new rows push offsets along).
+                    state.parser.screen_mut().set_scrollback(0);
+                    let before = state.parser.screen().scrollback_len();
+                    state.parser.process(chunk.as_bytes());
+                    let growth = state
+                        .parser
+                        .screen()
+                        .scrollback_len()
+                        .saturating_sub(before);
+                    if growth > 0 {
+                        for view in self.panes.values_mut() {
+                            if view.kind == backend && view.view_offset > 0 {
+                                view.view_offset += growth;
+                            }
+                        }
+                    }
+                }
             }
             AppEvent::Connected {
                 generation,
                 client,
                 monitor_tx,
+                logs_tx,
             } => {
                 if generation != self.generation || self.screen != Screen::Connecting {
                     return;
                 }
                 self.client = Some(client);
-                self.monitor_tx = Some(monitor_tx);
+                self.wm = WindowManager::new();
+                self.panes.clear();
+                self.backends.clear();
                 self.prefix_pending = false;
                 self.scroll_mode = false;
+                self.tab_seq = 1;
                 self.screen = Screen::Main;
+                self.backends
+                    .insert(PaneKind::Monitor, Backend::new(monitor_tx));
+                self.backends.insert(PaneKind::Logs, Backend::new(logs_tx));
+                let monitor = self.wm.focused();
+                let logs = self.wm.split_focused(Direction::Horizontal);
+                self.panes.insert(
+                    monitor,
+                    PaneView {
+                        kind: PaneKind::Monitor,
+                        view_offset: 0,
+                    },
+                );
+                self.panes.insert(
+                    logs,
+                    PaneView {
+                        kind: PaneKind::Logs,
+                        view_offset: 0,
+                    },
+                );
             }
             AppEvent::ConnectionFailed(message) | AppEvent::Disconnected(message) => {
                 if matches!(self.screen, Screen::Connecting | Screen::Main) {
                     self.error_message = message;
-                    self.monitor_tx = None;
+                    self.panes.clear();
+                    self.backends.clear();
                     self.prefix_pending = false;
                     self.scroll_mode = false;
                     self.screen = Screen::Error;
@@ -294,6 +379,50 @@ impl App {
         tokio::spawn(async move {
             connect_task(sender, url, generation).await;
         });
+    }
+
+    /// Applies a window-manager close outcome, dropping pane views.
+    /// Backends (and their history) survive; only views are removed.
+    fn handle_close_outcome(&mut self, outcome: CloseOutcome) {
+        match outcome {
+            CloseOutcome::ClosedPane { closed } => {
+                self.panes.remove(&closed);
+            }
+            CloseOutcome::ClosedTab { closed } => {
+                for id in closed {
+                    self.panes.remove(&id);
+                }
+            }
+            CloseOutcome::ReplacedPane { closed, opened } => {
+                self.panes.remove(&closed);
+                self.panes.insert(
+                    opened,
+                    PaneView {
+                        kind: PaneKind::Monitor,
+                        view_offset: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Splits the focused pane, attaching a same-kind view with full history.
+    fn split_focused(&mut self, axis: Direction) {
+        let target = self.wm.focused();
+        let kind = self
+            .panes
+            .get(&target)
+            .map_or(PaneKind::Monitor, |view| view.kind);
+        let id = self.wm.mint_id();
+        if self.wm.split_leaf(target, axis, id) {
+            self.panes.insert(
+                id,
+                PaneView {
+                    kind,
+                    view_offset: 0,
+                },
+            );
+        }
     }
 
     /// Set running to false to quit the application.
@@ -341,44 +470,121 @@ impl App {
             self.prefix_pending = true;
             return;
         }
-        if self.focus != Pane::Monitor {
-            self.handle_logs_scroll(key_event.code);
+        let focused = self.wm.focused();
+        let interactive = self
+            .panes
+            .get(&focused)
+            .is_some_and(|view| view.kind.is_interactive());
+        if !interactive {
+            self.handle_pane_scroll(key_event.code);
             return;
         }
         if let Some(sequence) = key_to_sequence(key_event)
-            && let Some(tx) = &self.monitor_tx
+            && let Some(view) = self.panes.get(&focused)
+            && let Some(backend) = self.backends.get(&view.kind)
         {
             // A failed send means the pump task is gone; its disconnect
             // event will move us to the error screen.
-            if tx.send(sequence).is_ok() {
-                // Typing returns to the live view.
-                self.monitor_scrollback = 0;
-                self.monitor.screen_mut().set_scrollback(0);
+            if backend.tx.send(sequence).is_ok() {
+                // Typing returns this view to the live view.
+                if let Some(view) = self.panes.get_mut(&focused) {
+                    view.view_offset = 0;
+                }
             }
         }
     }
 
-    /// Handles the key after a `Ctrl-B` prefix (tmux-style pane commands).
+    /// Handles the key after a `Ctrl-B` prefix (tmux-style window commands).
     fn handle_prefix_key(&mut self, key_event: KeyEvent) {
+        // Ctrl+arrows move the nearest border in that direction.
+        if key_event.modifiers.contains(KeyModifiers::CONTROL) {
+            let dir = match key_event.code {
+                KeyCode::Left => Some(NavDir::Left),
+                KeyCode::Right => Some(NavDir::Right),
+                KeyCode::Up => Some(NavDir::Up),
+                KeyCode::Down => Some(NavDir::Down),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                self.wm.resize_focused(dir, RESIZE_STEP);
+                return;
+            }
+        }
+        // Shift+arrows swap the focused pane with its neighbor.
+        if key_event.modifiers.contains(KeyModifiers::SHIFT) {
+            let dir = match key_event.code {
+                KeyCode::Left => Some(NavDir::Left),
+                KeyCode::Right => Some(NavDir::Right),
+                KeyCode::Up => Some(NavDir::Up),
+                KeyCode::Down => Some(NavDir::Down),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                self.wm.swap_focused(dir);
+                return;
+            }
+        }
         match key_event.code {
             // A second Ctrl-B passes a literal ^B through to the terminal.
-            KeyCode::Char('b')
-                if key_event.modifiers.contains(KeyModifiers::CONTROL)
-                    && self.focus == Pane::Monitor
-                    && let Some(tx) = &self.monitor_tx =>
-            {
-                let _ = tx.send("\x02".to_owned());
+            KeyCode::Char('b') if self.is_focused_interactive() => {
+                if let Some(view) = self.panes.get(&self.wm.focused()) {
+                    let kind = view.kind;
+                    if let Some(backend) = self.backends.get(&kind) {
+                        let _ = backend.tx.send("\x02".to_owned());
+                    }
+                }
             }
-            KeyCode::Left => self.focus = Pane::Monitor,
-            KeyCode::Right => self.focus = Pane::Logs,
-            KeyCode::Char('o') | KeyCode::Char(';') => {
-                self.focus = match self.focus {
-                    Pane::Monitor => Pane::Logs,
-                    Pane::Logs => Pane::Monitor,
-                };
+            KeyCode::Left => {
+                self.wm.focus_direction(NavDir::Left);
             }
-            KeyCode::Char('1') => self.focus = Pane::Monitor,
-            KeyCode::Char('2') => self.focus = Pane::Logs,
+            KeyCode::Right => {
+                self.wm.focus_direction(NavDir::Right);
+            }
+            KeyCode::Up => {
+                self.wm.focus_direction(NavDir::Up);
+            }
+            KeyCode::Down => {
+                self.wm.focus_direction(NavDir::Down);
+            }
+            // Next pane, cycling through the active tab.
+            KeyCode::Char('o') => {
+                let panes = self.wm.active_tab().panes();
+                if let Some(pos) = panes.iter().position(|id| *id == self.wm.focused()) {
+                    self.wm.focus_pane(panes[(pos + 1) % panes.len()]);
+                }
+            }
+            // Tabs 1–9.
+            KeyCode::Char(c @ '1'..='9') => {
+                self.wm.set_active_tab((c as usize) - ('1' as usize));
+            }
+            // New tab with a fresh Monitor view.
+            KeyCode::Char('c') => {
+                self.tab_seq += 1;
+                let id = self.wm.new_tab(format!("tab{}", self.tab_seq));
+                self.panes.insert(
+                    id,
+                    PaneView {
+                        kind: PaneKind::Monitor,
+                        view_offset: 0,
+                    },
+                );
+            }
+            // Close the active tab.
+            KeyCode::Char('&') => {
+                let outcome = self.wm.close_active_tab();
+                self.handle_close_outcome(outcome);
+            }
+            // Next / previous tab.
+            KeyCode::Char('n') => self.wm.next_tab(),
+            KeyCode::Char('p') => self.wm.prev_tab(),
+            // Split side by side (`%`) or stacked (`"`).
+            KeyCode::Char('%') => self.split_focused(Direction::Horizontal),
+            KeyCode::Char('"') => self.split_focused(Direction::Vertical),
+            // Close the focused pane.
+            KeyCode::Char('x') => {
+                let outcome = self.wm.close_focused();
+                self.handle_close_outcome(outcome);
+            }
             // tmux-style: enter keyboard scrollback mode for the focused pane.
             KeyCode::PageUp => {
                 self.scroll_mode = true;
@@ -389,10 +595,17 @@ impl App {
         }
     }
 
+    /// Whether the focused pane forwards keystrokes to its stream.
+    fn is_focused_interactive(&self) -> bool {
+        self.panes
+            .get(&self.wm.focused())
+            .is_some_and(|view| view.kind.is_interactive())
+    }
+
     /// Handles keys while keyboard scrollback mode is active.
     ///
-    /// Navigation scrolls the focused pane; `q`/`Esc`/`Enter` snaps back to
-    /// live output. `Ctrl-B` exits and immediately arms a new prefix.
+    /// Navigation scrolls the focused pane's backend; `q`/`Esc`/`Enter` snaps
+    /// back to live output. `Ctrl-B` exits and immediately arms a new prefix.
     fn handle_scroll_mode_key(&mut self, key_event: KeyEvent) {
         if key_event.code == KeyCode::Char('b')
             && key_event.modifiers.contains(KeyModifiers::CONTROL)
@@ -415,38 +628,50 @@ impl App {
         }
     }
 
-    /// Leaves keyboard scrollback mode, snapping the focused pane to live.
+    /// Leaves keyboard scrollback mode, snapping the focused view to live.
     fn exit_scroll_mode(&mut self) {
         self.scroll_mode = false;
-        let (parser, offset) = match self.focus {
-            Pane::Monitor => (&mut self.monitor, &mut self.monitor_scrollback),
-            Pane::Logs => (&mut self.logs, &mut self.logs_scrollback),
-        };
-        *offset = 0;
-        parser.screen_mut().set_scrollback(0);
+        if let Some(view) = self.focused_view_mut() {
+            view.view_offset = 0;
+        }
     }
 
-    /// Scrolls the focused pane by `lines` (positive scrolls up).
+    /// Scrolls the focused view by `lines` (positive scrolls up).
     fn scroll_focused(&mut self, lines: i32) {
-        let (parser, offset) = match self.focus {
-            Pane::Monitor => (&mut self.monitor, &mut self.monitor_scrollback),
-            Pane::Logs => (&mut self.logs, &mut self.logs_scrollback),
-        };
-        if lines >= 0 {
-            *offset = offset.saturating_add(lines as usize);
-        } else {
-            *offset = offset.saturating_sub(lines.unsigned_abs() as usize);
+        let max = self
+            .focused_view()
+            .and_then(|view| self.backends.get(&view.kind))
+            .map_or(0, |backend| backend.parser.screen().scrollback_len());
+        if let Some(view) = self.focused_view_mut() {
+            if lines >= 0 {
+                view.view_offset = (view.view_offset + lines as usize).min(max);
+            } else {
+                view.view_offset = view
+                    .view_offset
+                    .saturating_sub(lines.unsigned_abs() as usize);
+            }
         }
-        clamp_scrollback(parser, offset);
     }
 
     /// One page of scrollback for the focused pane.
     fn page_step(&self) -> i32 {
-        let rows = match self.focus {
-            Pane::Monitor => self.monitor_size.1,
-            Pane::Logs => self.logs_size.1,
-        } as i32;
+        let rows = self
+            .focused_view()
+            .and_then(|view| self.backends.get(&view.kind))
+            .map_or(DEFAULT_ROWS, |backend| backend.size.1) as i32;
         rows.saturating_sub(1).max(1)
+    }
+
+    /// Read-only access to the focused pane's view, if it exists.
+    fn focused_view(&self) -> Option<&PaneView> {
+        let focused = self.wm.focused();
+        self.panes.get(&focused)
+    }
+
+    /// Mutable access to the focused pane's view, if it exists.
+    fn focused_view_mut(&mut self) -> Option<&mut PaneView> {
+        let focused = self.wm.focused();
+        self.panes.get_mut(&focused)
     }
 
     /// Handles mouse input: click focuses a pane, the wheel scrolls it.
@@ -454,31 +679,28 @@ impl App {
         if self.screen != Screen::Main {
             return;
         }
-        let (monitor_area, logs_area) = crate::ui::pane_areas(self.last_area);
+        let panes = crate::ui::main_layout(self.last_area).panes;
         let position = ratatui::layout::Position::new(mouse.column, mouse.row);
-        let pane = if monitor_area.contains(position) {
-            Some(Pane::Monitor)
-        } else if logs_area.contains(position) {
-            Some(Pane::Logs)
-        } else {
-            None
-        };
+        // Ignore clicks outside the panes area (tab bar, status line).
+        if !panes.contains(position) {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(pane) = pane {
-                    self.focus_pane(pane);
+                if let Some(id) = self.wm.pane_at(position) {
+                    self.focus_pane(id);
                 }
             }
             MouseEventKind::ScrollUp => {
-                if let Some(pane) = pane {
-                    self.focus_pane(pane);
-                    self.wheel_scroll(pane, true);
+                if let Some(id) = self.wm.pane_at(position) {
+                    self.focus_pane(id);
+                    self.wheel_scroll(id, true);
                 }
             }
             MouseEventKind::ScrollDown => {
-                if let Some(pane) = pane {
-                    self.focus_pane(pane);
-                    self.wheel_scroll(pane, false);
+                if let Some(id) = self.wm.pane_at(position) {
+                    self.focus_pane(id);
+                    self.wheel_scroll(id, false);
                 }
             }
             _ => {}
@@ -486,43 +708,61 @@ impl App {
     }
 
     /// Focuses a pane; switching panes leaves keyboard scrollback mode.
-    fn focus_pane(&mut self, pane: Pane) {
-        if self.focus != pane {
-            self.focus = pane;
+    fn focus_pane(&mut self, pane: PaneId) {
+        if self.wm.focused() != pane {
+            self.wm.focus_pane(pane);
             self.scroll_mode = false;
         }
     }
 
-    /// Scrolls `pane` by a few lines without entering keyboard scroll mode.
-    fn wheel_scroll(&mut self, pane: Pane, up: bool) {
-        let (parser, offset) = match pane {
-            Pane::Monitor => (&mut self.monitor, &mut self.monitor_scrollback),
-            Pane::Logs => (&mut self.logs, &mut self.logs_scrollback),
-        };
-        if up {
-            *offset = offset.saturating_add(3);
-        } else {
-            *offset = offset.saturating_sub(3);
+    /// Scrolls a pane's view by a few lines without entering keyboard scroll mode.
+    fn wheel_scroll(&mut self, pane: PaneId, up: bool) {
+        let max = self
+            .panes
+            .get(&pane)
+            .and_then(|view| self.backends.get(&view.kind))
+            .map_or(0, |backend| backend.parser.screen().scrollback_len());
+        if let Some(view) = self.panes.get_mut(&pane) {
+            if up {
+                view.view_offset = (view.view_offset + WHEEL_LINES).min(max);
+            } else {
+                view.view_offset = view.view_offset.saturating_sub(WHEEL_LINES);
+            }
         }
-        clamp_scrollback(parser, offset);
     }
 
-    /// The Logs pane is read-only: all navigation scrolls the viewport.
-    fn handle_logs_scroll(&mut self, code: KeyCode) {
-        let rows = self.logs_size.1 as usize;
-        let offset = &mut self.logs_scrollback;
+    /// Read-only panes: navigation scrolls the view instead of reaching a terminal.
+    fn handle_pane_scroll(&mut self, code: KeyCode) {
+        let focused = self.wm.focused();
+        let Some(view) = self.panes.get(&focused) else {
+            return;
+        };
+        let rows = self
+            .backends
+            .get(&view.kind)
+            .map_or(DEFAULT_ROWS, |backend| backend.size.1) as usize;
+        let max = self
+            .backends
+            .get(&view.kind)
+            .map_or(0, |backend| backend.parser.screen().scrollback_len());
+        let Some(view) = self.panes.get_mut(&focused) else {
+            return;
+        };
         match code {
-            KeyCode::Up => *offset += 1,
-            KeyCode::Down => *offset = offset.saturating_sub(1),
-            KeyCode::PageUp => *offset += rows.saturating_sub(1).max(1),
-            KeyCode::PageDown => {
-                *offset = offset.saturating_sub(rows.saturating_sub(1).max(1));
+            KeyCode::Up => view.view_offset = (view.view_offset + 1).min(max),
+            KeyCode::Down => view.view_offset = view.view_offset.saturating_sub(1),
+            KeyCode::PageUp => {
+                view.view_offset = (view.view_offset + rows.saturating_sub(1).max(1)).min(max);
             }
-            KeyCode::Home => *offset = usize::MAX,
-            KeyCode::End => *offset = 0,
-            _ => return,
+            KeyCode::PageDown => {
+                view.view_offset = view
+                    .view_offset
+                    .saturating_sub(rows.saturating_sub(1).max(1));
+            }
+            KeyCode::Home => view.view_offset = max,
+            KeyCode::End => view.view_offset = 0,
+            _ => {}
         }
-        clamp_scrollback(&mut self.logs, offset);
     }
 
     fn byte_index(&self) -> usize {
@@ -562,24 +802,6 @@ impl App {
             .map_or(self.url_input.len(), |(index, _)| start + index);
         self.url_input.drain(start..end);
     }
-}
-
-/// Feeds terminal output into a parser, holding the scrollback view stable
-/// when the user scrolled up (new rows push the offset along).
-fn feed(parser: &mut vt100::Parser, offset: &mut usize, bytes: &[u8]) {
-    let before = parser.screen().scrollback_len();
-    parser.process(bytes);
-    let after = parser.screen().scrollback_len();
-    if *offset > 0 {
-        *offset = (*offset + after.saturating_sub(before)).min(after);
-    }
-    parser.screen_mut().set_scrollback(*offset);
-}
-
-/// Clamps a scrollback offset into the available history and applies it.
-fn clamp_scrollback(parser: &mut vt100::Parser, offset: &mut usize) {
-    *offset = (*offset).min(parser.screen().scrollback_len());
-    parser.screen_mut().set_scrollback(*offset);
 }
 
 /// Translates a key press into the byte sequence a terminal would send.
@@ -647,8 +869,8 @@ fn control_code(c: char) -> Option<String> {
     }
 }
 
-/// Background task: connects the proxy session plus both streams, then pumps
-/// them into the main loop. Reports exactly one terminal event.
+/// Background task: connects the proxy session plus both backend streams,
+/// then pumps them into the main loop. Reports exactly one terminal event.
 async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generation: u64) {
     let send = |event: AppEvent| {
         let _ = sender.send(Event::App(event));
@@ -660,7 +882,7 @@ async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generat
             return;
         }
     };
-    let monitor = match open_monitor(&url).await {
+    let monitor = match open_stream(&url, PaneKind::Monitor.endpoint()).await {
         Ok(socket) => socket,
         Err(err) => {
             send(AppEvent::ConnectionFailed(format!(
@@ -669,7 +891,7 @@ async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generat
             return;
         }
     };
-    let logs = match open_logs(&url).await {
+    let logs = match open_stream(&url, PaneKind::Logs.endpoint()).await {
         Ok(socket) => socket,
         Err(err) => {
             send(AppEvent::ConnectionFailed(format!(
@@ -680,19 +902,28 @@ async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generat
     };
 
     let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
-    tokio::spawn(pump_monitor(monitor, monitor_rx, sender.clone()));
-    tokio::spawn(pump_logs(logs, sender.clone()));
+    let (logs_tx, logs_rx) = mpsc::unbounded_channel();
+    tokio::spawn(pump_stream(
+        monitor,
+        PaneKind::Monitor,
+        monitor_rx,
+        sender.clone(),
+    ));
+    tokio::spawn(pump_stream(logs, PaneKind::Logs, logs_rx, sender.clone()));
     send(AppEvent::Connected {
         generation,
         client,
         monitor_tx,
+        logs_tx,
     });
 }
 
-/// Pumps the `/monitor` stream both ways: remote output into the main loop,
-/// local keystrokes into the socket.
-async fn pump_monitor(
+/// Pumps one backend stream both ways: remote output into the main loop,
+/// local keystrokes into the socket. Read-only backends simply never receive
+/// input, and a dropped input channel (closed backend) exits quietly.
+async fn pump_stream(
     mut socket: RawSocket,
+    backend: PaneKind,
     mut input: mpsc::UnboundedReceiver<String>,
     sender: mpsc::UnboundedSender<Event>,
 ) {
@@ -701,11 +932,11 @@ async fn pump_monitor(
             incoming = socket.next_text() => {
                 match incoming {
                     Ok(Some(chunk)) => {
-                        let _ = sender.send(Event::App(AppEvent::MonitorData(chunk)));
+                        let _ = sender.send(Event::App(AppEvent::TermData { backend, chunk }));
                     }
                     _ => {
                         let _ = sender.send(Event::App(AppEvent::Disconnected(
-                            "monitor stream closed".to_owned(),
+                            "stream closed".to_owned(),
                         )));
                         break;
                     }
@@ -716,30 +947,14 @@ async fn pump_monitor(
                     Some(text) => {
                         if socket.send_text(&text).await.is_err() {
                             let _ = sender.send(Event::App(AppEvent::Disconnected(
-                                "monitor stream closed".to_owned(),
+                                "stream closed".to_owned(),
                             )));
                             break;
                         }
                     }
+                    // The backend was dropped; exit quietly.
                     None => break,
                 }
-            }
-        }
-    }
-}
-
-/// Pumps the read-only `/logs` stream into the main loop.
-async fn pump_logs(mut socket: RawSocket, sender: mpsc::UnboundedSender<Event>) {
-    loop {
-        match socket.next_text().await {
-            Ok(Some(chunk)) => {
-                let _ = sender.send(Event::App(AppEvent::LogsData(chunk)));
-            }
-            _ => {
-                let _ = sender.send(Event::App(AppEvent::Disconnected(
-                    "logs stream closed".to_owned(),
-                )));
-                break;
             }
         }
     }
@@ -751,6 +966,51 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn ctrl_b() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+    }
+
+    /// Test app on the Main screen with two live views (Monitor | Logs)
+    /// sharing the session's backends.
+    fn two_pane_app() -> (App, mpsc::UnboundedReceiver<String>) {
+        let mut app = App {
+            screen: Screen::Main,
+            ..Default::default()
+        };
+        let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
+        let (logs_tx, _logs_rx) = mpsc::unbounded_channel();
+        app.backends
+            .insert(PaneKind::Monitor, Backend::new(monitor_tx));
+        app.backends.insert(PaneKind::Logs, Backend::new(logs_tx));
+        let monitor = app.wm.focused();
+        let logs = app.wm.split_focused(Direction::Horizontal);
+        app.panes.insert(
+            monitor,
+            PaneView {
+                kind: PaneKind::Monitor,
+                view_offset: 0,
+            },
+        );
+        app.panes.insert(
+            logs,
+            PaneView {
+                kind: PaneKind::Logs,
+                view_offset: 0,
+            },
+        );
+        app.wm.focus_pane(monitor);
+        // Populate the geometry cache directional focus needs.
+        app.wm.layout(Rect::new(0, 0, 100, 40));
+        (app, monitor_rx)
+    }
+
+    fn pane_of(app: &App, kind: PaneKind) -> PaneId {
+        app.panes
+            .iter()
+            .find_map(|(id, view)| (view.kind == kind).then_some(*id))
+            .unwrap()
     }
 
     #[test]
@@ -794,72 +1054,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefix_switches_panes_tmux_style() {
-        let mut app = App {
-            screen: Screen::Main,
-            ..Default::default()
-        };
-        assert_eq!(app.focus, Pane::Monitor);
+    async fn prefix_moves_focus_and_sends_caret_b() {
+        let (mut app, mut monitor_rx) = two_pane_app();
+        let monitor = pane_of(&app, PaneKind::Monitor);
+        let logs = pane_of(&app, PaneKind::Logs);
+        assert_eq!(app.wm.focused(), monitor);
 
         // Ctrl-B arms the prefix…
-        app.handle_key_events(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        app.handle_key_events(ctrl_b());
         assert!(app.prefix_pending);
         // …Right moves to Logs, Left back to Monitor.
         app.handle_key_events(key(KeyCode::Right));
         assert!(!app.prefix_pending);
-        assert_eq!(app.focus, Pane::Logs);
+        assert_eq!(app.wm.focused(), logs);
 
-        app.handle_key_events(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        app.handle_key_events(ctrl_b());
         app.handle_key_events(key(KeyCode::Left));
-        assert_eq!(app.focus, Pane::Monitor);
+        assert_eq!(app.wm.focused(), monitor);
 
-        // `o` toggles, Esc cancels without effect.
-        app.handle_key_events(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        // `o` cycles panes, Esc cancels without effect.
+        app.handle_key_events(ctrl_b());
         app.handle_key_events(key(KeyCode::Char('o')));
-        assert_eq!(app.focus, Pane::Logs);
+        assert_eq!(app.wm.focused(), logs);
 
-        app.handle_key_events(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        app.handle_key_events(ctrl_b());
         app.handle_key_events(key(KeyCode::Esc));
-        assert_eq!(app.focus, Pane::Logs);
+        assert_eq!(app.wm.focused(), logs);
+
+        // A double Ctrl-B passes ^B through to the focused Monitor pane.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Left));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(ctrl_b());
+        assert_eq!(monitor_rx.try_recv(), Ok("\x02".to_owned()));
     }
 
     #[tokio::test]
     async fn scroll_mode_navigates_and_exits_to_live() {
-        let mut app = App {
-            screen: Screen::Main,
-            ..Default::default()
-        };
+        let (mut app, _rx) = two_pane_app();
+        let monitor = pane_of(&app, PaneKind::Monitor);
         // Feed enough output to build scrollback (default 80x24 viewport).
         let feed: String = (0..50).map(|i| format!("line {i}\n")).collect();
-        app.monitor.process(feed.as_bytes());
-        assert!(app.monitor.screen().scrollback_len() > 0);
+        app.handle_app_event(AppEvent::TermData {
+            backend: PaneKind::Monitor,
+            chunk: feed,
+        });
+        assert_eq!(app.panes[&monitor].view_offset, 0);
+        assert!(
+            app.backends[&PaneKind::Monitor]
+                .parser
+                .screen()
+                .scrollback_len()
+                > 0
+        );
 
         // Ctrl-B PgUp enters scroll mode and pages up.
         app.handle_key_events(ctrl_b());
         app.handle_key_events(key(KeyCode::PageUp));
         assert!(app.scroll_mode);
-        assert!(app.monitor_scrollback > 0);
+        assert!(app.panes[&monitor].view_offset > 0);
 
         // Navigation scrolls; q exits back to live.
-        let offset = app.monitor_scrollback;
+        let offset = app.panes[&monitor].view_offset;
         app.handle_key_events(key(KeyCode::Up));
-        assert_eq!(app.monitor_scrollback, offset + 1);
+        assert_eq!(app.panes[&monitor].view_offset, offset + 1);
         app.handle_key_events(key(KeyCode::Char('q')));
         assert!(!app.scroll_mode);
-        assert_eq!(app.monitor_scrollback, 0);
+        assert_eq!(app.panes[&monitor].view_offset, 0);
     }
 
     #[tokio::test]
     async fn mouse_click_focuses_and_wheel_scrolls() {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let mut app = App {
-            screen: Screen::Main,
-            last_area: Rect::new(0, 0, 100, 40),
-            ..Default::default()
-        };
+        let (mut app, _rx) = two_pane_app();
+        app.last_area = Rect::new(0, 0, 100, 40);
+        let panes = crate::ui::main_layout(app.last_area).panes;
+        app.wm.layout(panes);
         let feed: String = (0..50).map(|i| format!("log {i}\n")).collect();
-        app.logs.process(feed.as_bytes());
+        app.handle_app_event(AppEvent::TermData {
+            backend: PaneKind::Logs,
+            chunk: feed,
+        });
 
         // Click on the right half focuses Logs.
         app.handle_mouse(MouseEvent {
@@ -868,27 +1144,113 @@ mod tests {
             row: 10,
             modifiers: KeyModifiers::empty(),
         });
-        assert_eq!(app.focus, Pane::Logs);
+        let logs = pane_of(&app, PaneKind::Logs);
+        assert_eq!(app.wm.focused(), logs);
 
-        // Wheel scrolls the pane under the cursor.
+        // Wheel scrolls the backend under the cursor.
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::ScrollUp,
             column: 80,
             row: 10,
             modifiers: KeyModifiers::empty(),
         });
-        assert_eq!(app.logs_scrollback, 3);
+        assert_eq!(app.panes[&logs].view_offset, 3);
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
             column: 80,
             row: 10,
             modifiers: KeyModifiers::empty(),
         });
-        assert_eq!(app.logs_scrollback, 0);
+        assert_eq!(app.panes[&logs].view_offset, 0);
     }
 
-    fn ctrl_b() -> KeyEvent {
-        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+    #[tokio::test]
+    async fn split_pane_shares_backend_history() {
+        let (mut app, _rx) = two_pane_app();
+        let feed: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        app.handle_app_event(AppEvent::TermData {
+            backend: PaneKind::Monitor,
+            chunk: feed,
+        });
+        let history = app.backends[&PaneKind::Monitor]
+            .parser
+            .screen()
+            .scrollback_len();
+        assert!(history > 0);
+
+        // Splitting needs no stream: the new view shares the backend.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('%')));
+        let monitor_views = app
+            .panes
+            .values()
+            .filter(|view| view.kind == PaneKind::Monitor)
+            .count();
+        assert_eq!(monitor_views, 2);
+        // No extra connection was opened: still exactly two backends.
+        assert_eq!(app.backends.len(), 2);
+        // Same parser, same history behind both views.
+        assert_eq!(
+            app.backends[&PaneKind::Monitor]
+                .parser
+                .screen()
+                .scrollback_len(),
+            history
+        );
+    }
+
+    #[tokio::test]
+    async fn panes_render_independent_views_of_shared_scrollback() {
+        use crossterm::event::MouseEventKind;
+        use ratatui::{buffer::Buffer, widgets::Widget};
+
+        let (mut app, _rx) = two_pane_app();
+        app.last_area = Rect::new(0, 0, 100, 40);
+        let panes = crate::ui::main_layout(app.last_area).panes;
+        app.wm.layout(panes);
+        // Feed enough output to build scrollback (default 80x24 viewport).
+        // NOTE: lines need CR LF, otherwise the terminal staircases.
+        let feed: String = (0..50).map(|i| format!("line {i}\r\n")).collect();
+        app.handle_app_event(AppEvent::TermData {
+            backend: PaneKind::Monitor,
+            chunk: feed,
+        });
+
+        // Split the Monitor: the new right-hand view shares the backend.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('%')));
+        let panes = crate::ui::main_layout(app.last_area).panes;
+        app.wm.layout(panes);
+
+        // Scroll only the middle view up; the left view stays live.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 30,
+            row: 10,
+            modifiers: KeyModifiers::empty(),
+        });
+
+        let mut buf = Buffer::empty(app.last_area);
+        let area = app.last_area;
+        (&mut app).render(area, &mut buf);
+        // Panes area starts at row 1; inner content at row 2.
+        // The scrolled view shows the same history three rows older.
+        let left: String = (1..20).map(|x| buf[(x, 2)].symbol()).collect();
+        let middle: String = (26..45).map(|x| buf[(x, 2)].symbol()).collect();
+        assert_eq!(
+            line_number(&left) - line_number(&middle),
+            3,
+            "{left:?} vs {middle:?}"
+        );
+    }
+
+    fn line_number(cells: &str) -> usize {
+        cells
+            .split_whitespace()
+            .nth(1)
+            .expect("row like 'line NN'")
+            .parse()
+            .expect("line number")
     }
 
     #[tokio::test]

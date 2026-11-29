@@ -6,12 +6,12 @@ use ratatui::{
     widgets::{Block, BorderType, Paragraph, Widget, Wrap},
 };
 
-use crate::app::{App, Pane, Screen};
+use crate::app::{App, Screen};
 
 /// Braille spinner frames for the connecting screen.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-impl Widget for &App {
+impl Widget for &mut App {
     fn render(self, area: Rect, buf: &mut Buffer) {
         match self.screen {
             Screen::Prompt => render_prompt(self, area, buf),
@@ -22,17 +22,28 @@ impl Widget for &App {
     }
 }
 
-/// Outer areas of the Monitor (left) and Logs (right) panes.
-pub fn pane_areas(area: Rect) -> (Rect, Rect) {
-    let outer = Layout::default()
+/// Outer areas of the Main screen: tab bar, panes, and status line.
+pub struct MainLayout {
+    pub tabs: Rect,
+    pub panes: Rect,
+    pub status: Rect,
+}
+
+/// Splits the terminal area into tab bar, panes, and status line.
+pub fn main_layout(area: Rect) -> MainLayout {
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
         .split(area);
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(outer[0]);
-    (panes[0], panes[1])
+    MainLayout {
+        tabs: rows[0],
+        panes: rows[1],
+        status: rows[2],
+    }
 }
 
 /// Usable terminal size (cols, rows) inside a bordered pane area.
@@ -43,7 +54,7 @@ pub fn inner_size(area: Rect) -> (u16, u16) {
     )
 }
 
-fn render_prompt(app: &App, area: Rect, buf: &mut Buffer) {
+fn render_prompt(app: &mut App, area: Rect, buf: &mut Buffer) {
     let popup = centered(area, 70, 7);
     let block = Block::bordered()
         .title(" Connect to Renode ")
@@ -86,7 +97,7 @@ fn render_prompt(app: &App, area: Rect, buf: &mut Buffer) {
     help.render(chunks[1], buf);
 }
 
-fn render_connecting(app: &App, area: Rect, buf: &mut Buffer) {
+fn render_connecting(app: &mut App, area: Rect, buf: &mut Buffer) {
     let popup = centered(area, 70, 5);
     let frame = SPINNER[app.spinner % SPINNER.len()];
     let block = Block::bordered()
@@ -109,7 +120,7 @@ fn render_connecting(app: &App, area: Rect, buf: &mut Buffer) {
     text.render(inner, buf);
 }
 
-fn render_error(app: &App, area: Rect, buf: &mut Buffer) {
+fn render_error(app: &mut App, area: Rect, buf: &mut Buffer) {
     let popup = centered(area, 70, 9);
     let block = Block::bordered()
         .title(" Connection failed ")
@@ -132,44 +143,89 @@ fn render_error(app: &App, area: Rect, buf: &mut Buffer) {
     text.render(inner, buf);
 }
 
-fn render_main(app: &App, area: Rect, buf: &mut Buffer) {
-    let (monitor_area, logs_area) = pane_areas(area);
-    let status_area = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(area)[1];
+fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let layout = main_layout(area);
+    render_tab_bar(app, layout.tabs, buf);
+    for (id, rect) in app.wm.cached_layout() {
+        let view = app.panes.get(&id).copied();
+        let Some(view) = view else {
+            // View without content yet: reserve the space.
+            render_placeholder(rect, buf);
+            continue;
+        };
+        let Some(backend) = app.backends.get_mut(&view.kind) else {
+            render_placeholder(rect, buf);
+            continue;
+        };
+        // Each pane shows the shared backend at its own scrollback offset.
+        let max = backend.parser.screen().scrollback_len();
+        backend
+            .parser
+            .screen_mut()
+            .set_scrollback(view.view_offset.min(max));
+        let show_cursor = view.view_offset == 0 && app.wm.focused() == id;
+        render_terminal(
+            backend.parser.screen(),
+            view.kind.title(),
+            app.wm.focused() == id,
+            view.kind.is_interactive() && show_cursor,
+            rect,
+            buf,
+        );
+    }
+    render_status(app, layout.status, buf);
+}
 
-    render_terminal(
-        app.monitor.screen(),
-        " Monitor ",
-        app.focus == Pane::Monitor,
-        true,
-        monitor_area,
-        buf,
-    );
-    render_terminal(
-        app.logs.screen(),
-        " Renode Logs ",
-        app.focus == Pane::Logs,
-        false,
-        logs_area,
-        buf,
-    );
+fn render_tab_bar(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let mut spans = Vec::new();
+    for (index, tab) in app.wm.tabs().iter().enumerate() {
+        let label = format!(" {}:{} ", index + 1, tab.name);
+        if index == app.wm.active_index() {
+            spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ));
+        } else {
+            spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
+        }
+    }
+    spans.push(Span::styled(
+        "  Ctrl-B c: new tab".to_owned(),
+        Style::default().fg(Color::DarkGray),
+    ));
+    Paragraph::new(Line::from(spans)).render(area, buf);
+}
 
-    let focus = match app.focus {
-        Pane::Monitor => "Monitor",
-        Pane::Logs => "Logs",
-    };
+fn render_placeholder(area: Rect, buf: &mut Buffer) {
+    let block = Block::bordered()
+        .title(" ○ opening… ")
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    block.render(area, buf);
+    Paragraph::new("connecting…")
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(Color::DarkGray))
+        .render(inner, buf);
+}
+
+fn render_status(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let focus = app
+        .panes
+        .get(&app.wm.focused())
+        .map_or("…", |view| view.kind.name());
     let hints = if app.scroll_mode {
         "SCROLL: ↑↓/PgUp/PgDn navigate, q/Esc/Enter exits ".to_owned()
     } else if app.prefix_pending {
-        "PREFIX: ←/→/o/1/2 select pane, PgUp scrolls, Ctrl-B sends ^B, Esc cancels ".to_owned()
+        "PREFIX: ←→↑↓ focus, %/\" split, x close, c tab, PgUp scroll, Esc cancels ".to_owned()
     } else {
         "Ctrl-B: prefix │ type: terminal │ Ctrl-C: quit ".to_owned()
     };
-    let status = Paragraph::new(format!(" {} │ focus: {focus} │ {hints}", app.pending_url))
+    let status = Paragraph::new(format!(" {} │ {focus} │ {hints}", app.pending_url))
         .style(Style::default().fg(Color::DarkGray));
-    status.render(status_area, buf);
+    status.render(area, buf);
 }
 
 /// Renders one terminal pane; `editable` panes show the cursor when focused.

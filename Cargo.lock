@@ -1504,12 +1504,13 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "renode-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "color-eyre",
  "crossterm",
  "futures",
  "ratatui",
+ "renode-tui-wm",
  "renode-ws-api-rs",
  "tokio",
  "vt100",
@@ -1517,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "renode-tui-wm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ratatui",
 ]

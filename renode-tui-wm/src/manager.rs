@@ -198,16 +198,31 @@ impl WindowManager {
     pub fn split_focused(&mut self, axis: Direction) -> PaneId {
         let focused = self.tabs[self.active].focus;
         let opened = self.mint();
+        let placed = self.split_leaf(focused, axis, opened);
+        debug_assert!(placed);
+        self.tabs[self.active].focus = opened;
+        opened
+    }
+
+    /// Mints a fresh pane id without attaching it anywhere.
+    ///
+    /// For asynchronous creation flows: mint first, open the stream, then
+    /// attach with [`WindowManager::split_leaf`] once it is ready.
+    pub fn mint_id(&mut self) -> PaneId {
+        self.mint()
+    }
+
+    /// Splits `target` along `axis`, placing the pre-minted `id` as the
+    /// second child. Focus is unchanged. Returns `false` when `target` is
+    /// not in the active tab.
+    pub fn split_leaf(&mut self, target: PaneId, axis: Direction, id: PaneId) -> bool {
         let node = Node::Split {
             axis,
             ratio: 0.5,
-            first: Box::new(Node::leaf(focused)),
-            second: Box::new(Node::leaf(opened)),
+            first: Box::new(Node::leaf(target)),
+            second: Box::new(Node::leaf(id)),
         };
-        let tab = &mut self.tabs[self.active];
-        debug_assert!(tab.root.replace(focused, node));
-        tab.focus = opened;
-        opened
+        self.tabs[self.active].root.replace(target, node)
     }
 
     /// Closes the focused pane, collapsing the tree around it.
@@ -278,6 +293,14 @@ impl WindowManager {
     /// Returns the cached area of a pane from the last [`WindowManager::layout`].
     pub fn leaf_area(&self, id: PaneId) -> Option<Rect> {
         self.last_layout.get(&id).copied()
+    }
+
+    /// Returns all cached leaf areas from the last [`WindowManager::layout`].
+    pub fn cached_layout(&self) -> Vec<(PaneId, Rect)> {
+        self.last_layout
+            .iter()
+            .map(|(id, area)| (*id, *area))
+            .collect()
     }
 
     /// Hit-tests a terminal position against the last layout.
@@ -490,6 +513,33 @@ mod tests {
         let areas = wm.layout(Rect::new(0, 0, 100, 40));
         assert_eq!(areas[0].1.width, 60);
         assert_eq!(areas[1].1.width, 40);
+    }
+
+    #[test]
+    fn split_leaf_places_pre_minted_id() {
+        let mut wm = WindowManager::new();
+        wm.layout(Rect::new(0, 0, 100, 40));
+        let target = wm.focused();
+        let id = wm.mint_id();
+        assert!(wm.split_leaf(target, Direction::Vertical, id));
+        // Focus is unchanged by the targeted split.
+        assert_eq!(wm.focused(), target);
+        assert_eq!(wm.active_tab().panes(), vec![target, id]);
+        // Unknown target fails without touching the tree.
+        let spare = wm.mint_id();
+        assert!(!wm.split_leaf(PaneId::new(999), Direction::Vertical, spare));
+        assert_eq!(wm.active_tab().panes().len(), 2);
+    }
+
+    #[test]
+    fn cached_layout_matches_last_layout_call() {
+        let mut wm = manager_with_two_panes();
+        let from_layout = wm.layout(Rect::new(0, 0, 100, 40));
+        let mut cached = wm.cached_layout();
+        let mut expected = from_layout;
+        cached.sort_by_key(|(id, _)| id.get());
+        expected.sort_by_key(|(id, _)| id.get());
+        assert_eq!(cached, expected);
     }
 
     #[test]

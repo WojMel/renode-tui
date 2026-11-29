@@ -26,23 +26,30 @@ pub enum Event {
     App(AppEvent),
 }
 
+use crate::app::PaneKind;
+
 /// Application events.
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     /// Quit the application.
     Quit,
-    /// One chunk of raw output from the `/monitor` stream.
-    MonitorData(String),
-    /// One chunk of raw output from the `/logs` stream.
-    LogsData(String),
-    /// The proxy session and streams are ready.
+    /// One chunk of raw output from a shared terminal backend.
+    TermData {
+        /// Backend the output belongs to.
+        backend: PaneKind,
+        /// Raw bytes as text (terminal escape sequences included).
+        chunk: String,
+    },
+    /// The proxy session and both backend streams are ready.
     Connected {
         /// Connect generation; stale attempts are ignored.
         generation: u64,
         /// Live `/proxy` session.
         client: renode_ws_api_rs::WsApiClient,
-        /// Sends keystrokes to the `/monitor` stream.
+        /// Sends keystrokes to the `/monitor` pump task.
         monitor_tx: mpsc::UnboundedSender<String>,
+        /// Sends keystrokes to the `/logs` pump task (unused, kept alive).
+        logs_tx: mpsc::UnboundedSender<String>,
     },
     /// Connecting failed; carries a human-readable message.
     ConnectionFailed(String),
