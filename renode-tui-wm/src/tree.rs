@@ -13,11 +13,28 @@ const MIN_RATIO: f32 = 0.05;
 /// Clamp bounds for split ratios, so no pane can be resized to zero.
 const MAX_RATIO: f32 = 0.95;
 
-/// Unique identifier for a pane.
+/// Unique identifier for a split node (a tile group). Minted on creation;
+/// stable across edits until the group itself is closed.
 ///
 /// The manager mints these; the application owns the content behind each id
 /// (terminal state, scrollback, …) and drops it when an operation reports
 /// the id as closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupId(u64);
+
+impl GroupId {
+    /// Creates an id from a raw counter value.
+    pub fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// Returns the raw counter value.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Unique identifier for a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneId(u64);
 
@@ -40,6 +57,8 @@ pub enum Node {
     Leaf(PaneId),
     /// A split of the area between two children.
     Split {
+        /// Stable identity of this group (for selection).
+        id: GroupId,
         /// [`Direction::Horizontal`] = side by side, [`Direction::Vertical`] = stacked.
         axis: Direction,
         /// Share of the area (0–1) given to `first`; the rest goes to `second`.
@@ -110,6 +129,7 @@ impl Node {
             Self::Leaf(id) if id == target => None,
             Self::Leaf(_) => Some(self),
             Self::Split {
+                id,
                 axis,
                 ratio,
                 first,
@@ -119,6 +139,7 @@ impl Node {
                 (None, second) => second,
                 (first, None) => first,
                 (Some(first), Some(second)) => Some(Self::Split {
+                    id,
                     axis,
                     ratio,
                     first: Box::new(first),
@@ -131,14 +152,297 @@ impl Node {
     /// Swaps the positions of two leaves. No-op when either id is missing.
     pub fn swap_ids(&mut self, first_id: PaneId, second_id: PaneId) {
         match self {
-            Self::Leaf(id) if *id == first_id => *id = second_id,
-            Self::Leaf(id) if *id == second_id => *id = first_id,
-            Self::Leaf(_) => {}
-            Self::Split { first, second, .. } => {
+            Node::Leaf(id) if *id == first_id => *id = second_id,
+            Node::Leaf(id) if *id == second_id => *id = first_id,
+            Node::Leaf(_) => {}
+            Node::Split { first, second, .. } => {
                 first.swap_ids(first_id, second_id);
                 second.swap_ids(first_id, second_id);
             }
         }
+    }
+
+    /// Path from the root to the leaf `target`: one entry per level,
+    /// `true` = descend into `first`. `None` when absent.
+    pub fn path_to(&self, target: PaneId) -> Option<Vec<bool>> {
+        match self {
+            Self::Leaf(id) if *id == target => Some(Vec::new()),
+            Self::Leaf(_) => None,
+            Self::Split { first, second, .. } => first
+                .path_to(target)
+                .map(|mut path| {
+                    path.insert(0, true);
+                    path
+                })
+                .or_else(|| {
+                    second.path_to(target).map(|mut path| {
+                        path.insert(0, false);
+                        path
+                    })
+                }),
+        }
+    }
+
+    /// Path from the root to the split group `target`, or `None`.
+    pub fn path_to_group(&self, target: GroupId) -> Option<Vec<bool>> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split {
+                id, first, second, ..
+            } => {
+                if *id == target {
+                    return Some(Vec::new());
+                }
+                first
+                    .path_to_group(target)
+                    .map(|mut path| {
+                        path.insert(0, true);
+                        path
+                    })
+                    .or_else(|| {
+                        second.path_to_group(target).map(|mut path| {
+                            path.insert(0, false);
+                            path
+                        })
+                    })
+            }
+        }
+    }
+
+    /// Returns `true` when a group with this id exists in the subtree.
+    pub fn contains_group(&self, target: GroupId) -> bool {
+        self.path_to_group(target).is_some()
+    }
+
+    /// Returns the group id at `path`, if the node there is a split.
+    pub fn group_id_at(&self, path: &[bool]) -> Option<GroupId> {
+        match self.node_at(path) {
+            Some(Node::Split { id, .. }) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Returns the node at `path`, or `None` for an invalid path.
+    pub(crate) fn node_at(&self, path: &[bool]) -> Option<&Node> {
+        let mut node = self;
+        for &go_first in path {
+            node = match node {
+                Node::Split { first, second, .. } => {
+                    if go_first {
+                        first
+                    } else {
+                        second
+                    }
+                }
+                Node::Leaf(_) => return None,
+            };
+        }
+        Some(node)
+    }
+
+    /// Replaces the subtree at `path` with `node`. Returns `false` for an
+    /// invalid path (then nothing changes).
+    pub fn replace_at(&mut self, path: &[bool], node: Node) -> bool {
+        match path.split_first() {
+            None => {
+                *self = node;
+                true
+            }
+            Some((&go_first, rest)) => match self {
+                Node::Split { first, second, .. } => {
+                    if go_first {
+                        first.replace_at(rest, node)
+                    } else {
+                        second.replace_at(rest, node)
+                    }
+                }
+                Node::Leaf(_) => false,
+            },
+        }
+    }
+
+    /// Removes the subtree at `path`, collapsing its parent around the
+    /// surviving sibling. Returns the removed subtree, or `None` for an
+    /// empty path (callers decide what an empty tree means).
+    pub fn take_at(&mut self, path: &[bool]) -> Option<Node> {
+        let (&last, prefix) = path.split_last()?;
+        let parent = self.node_at_mut(prefix)?;
+        match parent {
+            Node::Split { first, second, .. } => {
+                // Dummy leaves never escape: one is dropped, the other is
+                // immediately overwritten below.
+                let (taken, kept): (&mut Node, &mut Node) = if last {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let taken = std::mem::replace(taken, Node::Leaf(PaneId::new(u64::MAX)));
+                let kept = std::mem::replace(kept, Node::Leaf(PaneId::new(u64::MAX)));
+                *parent = kept;
+                Some(taken)
+            }
+            Node::Leaf(_) => None,
+        }
+    }
+
+    /// Wraps the whole subtree in a new split holding `new_leaf`.
+    /// `new_first` puts the new leaf left/top, otherwise right/bottom.
+    pub fn wrap(
+        &mut self,
+        id: GroupId,
+        axis: Direction,
+        ratio: f32,
+        new_leaf: PaneId,
+        new_first: bool,
+    ) {
+        // Dummy leaf never escapes: it is consumed by the new split below.
+        let old = std::mem::replace(self, Node::Leaf(PaneId::new(u64::MAX)));
+        *self = if new_first {
+            Node::Split {
+                id,
+                axis,
+                ratio,
+                first: Box::new(Node::leaf(new_leaf)),
+                second: Box::new(old),
+            }
+        } else {
+            Node::Split {
+                id,
+                axis,
+                ratio,
+                first: Box::new(old),
+                second: Box::new(Node::leaf(new_leaf)),
+            }
+        };
+    }
+
+    pub(crate) fn node_at_mut(&mut self, path: &[bool]) -> Option<&mut Node> {
+        let mut node = self;
+        for &go_first in path {
+            node = match node {
+                Node::Split { first, second, .. } => {
+                    if go_first {
+                        first
+                    } else {
+                        second
+                    }
+                }
+                Node::Leaf(_) => return None,
+            };
+        }
+        Some(node)
+    }
+
+    /// Moves the subtree at `path` one step in `axis` direction
+    /// (`positive` = right/down).
+    ///
+    /// i3-style: swaps with a direct sibling leaf (preserving ratios),
+    /// relocates next to a nested `neighbor` inside its own split, or — with
+    /// no neighbor — bubbles out by wrapping the remainder. Returns the new
+    /// tree and whether anything moved.
+    pub fn move_subtree(
+        mut root: Node,
+        path: &[bool],
+        axis: Direction,
+        positive: bool,
+        new_group: GroupId,
+        neighbor: Option<PaneId>,
+    ) -> (Node, bool) {
+        if path.is_empty() {
+            return (root, false);
+        }
+        // Sibling swap: the other child is exactly the neighbor leaf.
+        if let Some(other) = neighbor {
+            let parent_path = &path[..path.len() - 1];
+            let slot = path[path.len() - 1];
+            let sibling_is_neighbor = matches!(
+                root.node_at(parent_path),
+                Some(Node::Split { first, second, .. }) if {
+                    let other_child: &Node = if slot { second } else { first };
+                    matches!(other_child, Node::Leaf(found) if *found == other)
+                }
+            );
+            if sibling_is_neighbor {
+                if let Some(Node::Split { first, second, .. }) = root.node_at_mut(parent_path) {
+                    std::mem::swap(first, second);
+                }
+                return (root, true);
+            }
+        }
+        // Relocate next to a nested neighbor inside its own split.
+        if let Some(other) = neighbor.filter(|&other| root.contains(other)) {
+            let taken = root.take_at(path).expect("path was just validated");
+            let other_path = root.path_to(other).expect("neighbor survives removal");
+            let placed = if positive {
+                Node::Split {
+                    id: new_group,
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(taken),
+                    second: Box::new(Node::leaf(other)),
+                }
+            } else {
+                Node::Split {
+                    id: new_group,
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(Node::leaf(other)),
+                    second: Box::new(taken),
+                }
+            };
+            assert!(
+                root.replace_at(&other_path, placed),
+                "neighbor path was just computed"
+            );
+            return (root, true);
+        }
+        // No neighbor: bubble out by wrapping the remainder.
+        // A lone pane has nowhere to go.
+        match root.take_at(path) {
+            None => (root, false),
+            Some(taken) => {
+                let wrapped = if positive {
+                    Node::Split {
+                        id: new_group,
+                        axis,
+                        ratio: 0.5,
+                        first: Box::new(root),
+                        second: Box::new(taken),
+                    }
+                } else {
+                    Node::Split {
+                        id: new_group,
+                        axis,
+                        ratio: 0.5,
+                        first: Box::new(taken),
+                        second: Box::new(root),
+                    }
+                };
+                (wrapped, true)
+            }
+        }
+    }
+
+    /// Moves `id` one step in `axis` direction (`positive` = right/down).
+    ///
+    /// i3-style: swaps with a direct sibling (preserving ratios), relocates
+    /// next to a nested `neighbor` inside its own split, or — with no
+    /// neighbor — bubbles out by wrapping the remainder. Returns the new
+    /// tree and whether anything moved. `new_group` ids the split created
+    /// by a relocate/bubble (unused on a plain swap).
+    pub fn move_leaf(
+        root: Node,
+        id: PaneId,
+        axis: Direction,
+        positive: bool,
+        new_group: GroupId,
+        neighbor: Option<PaneId>,
+    ) -> (Node, bool) {
+        if !root.contains(id) {
+            return (root, false);
+        }
+        let path = root.path_to(id).expect("leaf is present");
+        Self::move_subtree(root, &path, axis, positive, new_group, neighbor)
     }
 
     /// Moves the nearest border in `sign` direction (`-1` = left/up, `+1` =
@@ -154,6 +458,7 @@ impl Node {
                 ratio,
                 first,
                 second,
+                ..
             } => {
                 if !first.contains(target) && !second.contains(target) {
                     return false;
@@ -188,6 +493,7 @@ impl Node {
                 ratio,
                 first,
                 second,
+                ..
             } => {
                 let ratio = ratio.clamp(0.0, 1.0);
                 match axis {
@@ -246,6 +552,7 @@ mod tests {
     #[test]
     fn split_divides_area_by_ratio() {
         let tree = Node::Split {
+            id: GroupId::new(101),
             axis: Direction::Horizontal,
             ratio: 0.5,
             first: Box::new(leaf(1)),
@@ -264,10 +571,12 @@ mod tests {
     #[test]
     fn nested_splits_nest_areas() {
         let tree = Node::Split {
+            id: GroupId::new(102),
             axis: Direction::Horizontal,
             ratio: 0.5,
             first: Box::new(leaf(1)),
             second: Box::new(Node::Split {
+                id: GroupId::new(103),
                 axis: Direction::Vertical,
                 ratio: 0.25,
                 first: Box::new(leaf(2)),
@@ -288,6 +597,7 @@ mod tests {
     #[test]
     fn remove_collapses_single_child_splits() {
         let tree = || Node::Split {
+            id: GroupId::new(104),
             axis: Direction::Horizontal,
             ratio: 0.5,
             first: Box::new(leaf(1)),
@@ -307,10 +617,12 @@ mod tests {
     #[test]
     fn resize_moves_deepest_matching_border() {
         let mut tree = Node::Split {
+            id: GroupId::new(105),
             axis: Direction::Horizontal,
             ratio: 0.5,
             first: Box::new(leaf(1)),
             second: Box::new(Node::Split {
+                id: GroupId::new(106),
                 axis: Direction::Horizontal,
                 ratio: 0.5,
                 first: Box::new(leaf(2)),
@@ -330,6 +642,7 @@ mod tests {
     #[test]
     fn resize_clamps_ratio() {
         let mut tree = Node::Split {
+            id: GroupId::new(107),
             axis: Direction::Horizontal,
             ratio: 0.5,
             first: Box::new(leaf(1)),
@@ -344,6 +657,7 @@ mod tests {
     #[test]
     fn swap_ids_exchanges_leaves() {
         let mut tree = Node::Split {
+            id: GroupId::new(108),
             axis: Direction::Horizontal,
             ratio: 0.5,
             first: Box::new(leaf(1)),

@@ -149,6 +149,13 @@ fn render_error(app: &mut App, area: Rect, buf: &mut Buffer) {
 fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
     let layout = main_layout(area);
     render_tab_bar(app, layout.tabs, buf);
+    // Panes of the selected group get a distinct border.
+    let grouped: std::collections::HashSet<renode_tui_wm::PaneId> = match app.wm.selection() {
+        renode_tui_wm::Focus::Group(gid) => {
+            app.wm.active_tab().group_panes(gid).into_iter().collect()
+        }
+        renode_tui_wm::Focus::Pane(_) => std::collections::HashSet::new(),
+    };
     for (id, rect) in app.wm.cached_layout() {
         let view = app.panes.get(&id).cloned();
         let Some(view) = view else {
@@ -167,6 +174,13 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
             .screen_mut()
             .set_scrollback(view.view_offset.min(max));
         let show_cursor = view.view_offset == 0 && app.wm.focused() == id;
+        let border = if app.wm.focused() == id {
+            Style::default().fg(Color::Cyan)
+        } else if grouped.contains(&id) {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
         render_terminal(
             backend.parser.screen(),
             &view.kind.title(),
@@ -174,6 +188,7 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
             view.kind.is_interactive() && show_cursor,
             rect,
             buf,
+            border,
         );
     }
     render_status(app, layout.status, buf);
@@ -183,6 +198,29 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
     if app.palette.is_some() {
         render_palette(app, area, buf);
     }
+}
+
+fn render_tab_bar(app: &mut App, area: Rect, buf: &mut Buffer) {
+    Clear.render(area, buf);
+    let mut spans = Vec::new();
+    for (index, tab) in app.wm.tabs().iter().enumerate() {
+        let label = format!(" {}:{} ", index + 1, tab.name);
+        if index == app.wm.active_index() {
+            spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ));
+        } else {
+            spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
+        }
+    }
+    spans.push(Span::styled(
+        "  Ctrl-B c: new tab".to_owned(),
+        Style::default().fg(Color::DarkGray),
+    ));
+    Paragraph::new(Line::from(spans)).render(area, buf);
 }
 
 fn render_picker(app: &mut App, area: Rect, buf: &mut Buffer) {
@@ -279,29 +317,6 @@ fn render_palette(app: &mut App, area: Rect, buf: &mut Buffer) {
     Paragraph::new(lines).render(chunks[1], buf);
 }
 
-fn render_tab_bar(app: &mut App, area: Rect, buf: &mut Buffer) {
-    Clear.render(area, buf);
-    let mut spans = Vec::new();
-    for (index, tab) in app.wm.tabs().iter().enumerate() {
-        let label = format!(" {}:{} ", index + 1, tab.name);
-        if index == app.wm.active_index() {
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            ));
-        } else {
-            spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
-        }
-    }
-    spans.push(Span::styled(
-        "  Ctrl-B c: new tab".to_owned(),
-        Style::default().fg(Color::DarkGray),
-    ));
-    Paragraph::new(Line::from(spans)).render(area, buf);
-}
-
 fn render_placeholder(area: Rect, buf: &mut Buffer) {
     Clear.render(area, buf);
     let block = Block::bordered()
@@ -318,15 +333,23 @@ fn render_placeholder(area: Rect, buf: &mut Buffer) {
 
 fn render_status(app: &mut App, area: Rect, buf: &mut Buffer) {
     Clear.render(area, buf);
-    let focus = app
-        .panes
-        .get(&app.wm.focused())
-        .map(|view| view.kind.name())
-        .unwrap_or_else(|| "…".to_owned());
+    let focus = match app.wm.selection() {
+        renode_tui_wm::Focus::Pane(_) => app
+            .panes
+            .get(&app.wm.focused())
+            .map(|view| view.kind.name())
+            .unwrap_or_else(|| "…".to_owned()),
+        renode_tui_wm::Focus::Group(gid) => {
+            format!(
+                "Group ({} panes)",
+                app.wm.active_tab().group_panes(gid).len()
+            )
+        }
+    };
     let hints = if app.scroll_mode {
         "SCROLL: ↑↓/PgUp/PgDn navigate, q/Esc/Enter exits ".to_owned()
     } else if app.prefix_pending {
-        "PREFIX: ←→↑↓ focus, %/\" split, x close, c tab, p commands, PgUp scroll, Esc cancels "
+        "PREFIX: ←→↑↓ focus, a/z group, %/\" split, x close, c tab, p commands, PgUp scroll, Esc cancels".to_owned()
             .to_owned()
             .to_owned()
     } else {
@@ -345,12 +368,8 @@ fn render_terminal(
     editable: bool,
     area: Rect,
     buf: &mut Buffer,
+    border: Style,
 ) {
-    let border = if focused {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
     let block = Block::bordered()
         .title(title)
         .border_type(BorderType::Rounded)

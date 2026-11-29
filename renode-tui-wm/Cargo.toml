@@ -1,6 +1,6 @@
 [package]
 name = "renode-tui-wm"
-version = "0.1.1"
+version = "0.2.0"
 description = "Tabbed tiling window manager for ratatui applications"
 authors = ["Wojciech Meller <wojmel97@gmail.com>"]
 license = "MIT"

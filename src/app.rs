@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Direction, Rect};
-use renode_tui_wm::{CloseOutcome, NavDir, PaneId, WindowManager};
+use renode_tui_wm::{CloseOutcome, Focus, NavDir, PaneId, WindowManager};
 use renode_ws_api_rs::{EventMessage, RawSocket, WsApiClient, open_stream};
 use tokio::sync::mpsc;
 
@@ -472,6 +472,11 @@ impl App {
             CloseOutcome::ClosedPane { closed } => {
                 self.panes.remove(&closed);
             }
+            CloseOutcome::ClosedGroup { closed } => {
+                for id in closed {
+                    self.panes.remove(&id);
+                }
+            }
             CloseOutcome::ClosedTab { closed } => {
                 for id in closed {
                     self.panes.remove(&id);
@@ -490,30 +495,28 @@ impl App {
         }
     }
 
-    /// Splits the focused pane, attaching a same-kind view with full history.
+    /// Splits the current selection, attaching a same-kind view with full
+    /// history. A selected group is wrapped as a whole.
     fn split_focused(&mut self, axis: Direction) {
-        let target = self.wm.focused();
         let kind = self
             .panes
-            .get(&target)
+            .get(&self.wm.focused())
             .map(|view| view.kind.clone())
             .unwrap_or(PaneKind::Monitor);
         self.split_with(axis, kind);
     }
 
-    /// Splits the focused pane, attaching a view of `kind` with full history.
+    /// Splits the current selection, attaching a view of `kind` with full
+    /// history. A selected group is wrapped as a whole.
     fn split_with(&mut self, axis: Direction, kind: PaneKind) {
-        let target = self.wm.focused();
-        let id = self.wm.mint_id();
-        if self.wm.split_leaf(target, axis, id) {
-            self.panes.insert(
-                id,
-                PaneView {
-                    kind,
-                    view_offset: 0,
-                },
-            );
-        }
+        let id = self.wm.split_focused(axis);
+        self.panes.insert(
+            id,
+            PaneView {
+                kind,
+                view_offset: 0,
+            },
+        );
     }
 
     /// Starts the two-step UART picker (machine, then UART).
@@ -756,6 +759,14 @@ impl App {
             self.prefix_pending = true;
             return;
         }
+        // A selected group captures everything except navigation: Esc
+        // descends back into it; other keys are handled by the prefix map.
+        if matches!(self.wm.selection(), Focus::Group(_)) {
+            if key_event.code == KeyCode::Esc {
+                self.wm.focus_child();
+            }
+            return;
+        }
         let focused = self.wm.focused();
         let interactive = self
             .panes
@@ -796,7 +807,8 @@ impl App {
                 return;
             }
         }
-        // Shift+arrows swap the focused pane with its neighbor.
+        // Shift+arrows move the focused pane i3-style (swap with a
+        // sibling, relocate into a nested split, or bubble out at edges).
         if key_event.modifiers.contains(KeyModifiers::SHIFT) {
             let dir = match key_event.code {
                 KeyCode::Left => Some(NavDir::Left),
@@ -806,7 +818,7 @@ impl App {
                 _ => None,
             };
             if let Some(dir) = dir {
-                self.wm.swap_focused(dir);
+                self.wm.move_focused(dir);
                 return;
             }
         }
@@ -835,6 +847,14 @@ impl App {
             }
             // Next pane, cycling through the active tab.
             KeyCode::Char('o') => self.focus_next_pane(),
+            // Select the parent group (i3-style); repeat to climb up.
+            KeyCode::Char('a') => {
+                self.wm.focus_parent();
+            }
+            // Descend back into the selected group.
+            KeyCode::Char('z') => {
+                self.wm.focus_child();
+            }
             // Tabs 1–9.
             KeyCode::Char(c @ '1'..='9') => {
                 self.wm.set_active_tab((c as usize) - ('1' as usize));
@@ -962,10 +982,14 @@ impl App {
     }
 
     /// Whether the focused pane forwards keystrokes to its stream.
+    /// Only a directly selected interactive pane does; a selected group
+    /// never captures typing.
     fn is_focused_interactive(&self) -> bool {
-        self.panes
-            .get(&self.wm.focused())
-            .is_some_and(|view| view.kind.is_interactive())
+        matches!(self.wm.selection(), Focus::Pane(_))
+            && self
+                .panes
+                .get(&self.wm.focused())
+                .is_some_and(|view| view.kind.is_interactive())
     }
 
     /// Handles keys while keyboard scrollback mode is active.
@@ -1354,6 +1378,12 @@ mod tests {
 
     fn ctrl_b() -> KeyEvent {
         KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+    }
+
+    /// Recomputes layout like the main loop does before every frame.
+    fn relayout(app: &mut App) {
+        let panes = crate::ui::main_layout(app.last_area).panes;
+        app.wm.layout(panes);
     }
 
     /// Test app on the Main screen with two live views (Monitor | Logs)
@@ -1809,6 +1839,99 @@ mod tests {
             data: serde_json::json!({ "name": "uart0" }),
         }));
         assert_eq!(app.panes.len(), panes_before);
+    }
+
+    #[tokio::test]
+    async fn prefix_shift_arrow_moves_pane_i3_style() {
+        let (mut app, _rx) = two_pane_app();
+        let left = pane_of(&app, PaneKind::Monitor);
+        // Shift+Right swaps with the direct sibling; focus follows content.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.wm.focused(), left);
+        let panes = app.wm.active_tab().panes();
+        assert_eq!(panes[1], left);
+    }
+
+    #[tokio::test]
+    async fn group_select_split_close() {
+        let (mut app, _rx) = two_pane_app();
+        // Focus Logs, split it stacked: [Monitor | [Logs / Logs]].
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Right));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('"')));
+        assert_eq!(app.panes.len(), 3);
+
+        // Ctrl-B a selects the parent group (the right column).
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('a')));
+        let members = match app.wm.selection() {
+            Focus::Group(gid) => app.wm.active_tab().group_panes(gid),
+            Focus::Pane(_) => panic!("expected a group selection"),
+        };
+        assert_eq!(members.len(), 2);
+
+        // Esc descends back into a pane.
+        app.handle_key_events(key(KeyCode::Esc));
+        assert!(matches!(app.wm.selection(), Focus::Pane(_)));
+
+        // Re-select and close the whole group at once.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('a')));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('x')));
+        assert_eq!(app.panes.len(), 1);
+        assert!(matches!(app.wm.selection(), Focus::Pane(_)));
+    }
+
+    #[tokio::test]
+    async fn group_split_wraps_and_move_relocates() {
+        let (mut app, _rx) = two_pane_app();
+        app.last_area = Rect::new(0, 0, 100, 40);
+        let monitor = app.wm.focused();
+        // Focus Logs, split it stacked: [Monitor | [Logs / Logs2]].
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Right));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('"')));
+        let logs2 = app.wm.focused();
+        relayout(&mut app);
+        // Select the right column, then wrap it side by side.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('a')));
+        assert!(matches!(app.wm.selection(), Focus::Group(_)));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('%')));
+        let wrapped = app.wm.focused();
+        assert_eq!(app.panes.len(), 4);
+        relayout(&mut app);
+
+        // Select the column again (focus a member, then parent).
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Left));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('a')));
+        let column = match app.wm.selection() {
+            Focus::Group(gid) => gid,
+            Focus::Pane(_) => panic!("expected a group"),
+        };
+        let members = app.wm.active_tab().group_panes(column);
+        assert_eq!(members.len(), 2);
+        assert!(members.contains(&logs2));
+
+        // Move the column left, next to Monitor.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert!(matches!(app.wm.selection(), Focus::Group(_)));
+
+        let areas = app.wm.layout(Rect::new(0, 0, 100, 40));
+        let rect_of = |id: PaneId| areas.iter().find(|(pid, _)| *pid == id).unwrap().1;
+        // Column shifted left next to Monitor; wrapped pane stays right.
+        assert_eq!(rect_of(members[0]), Rect::new(25, 0, 25, 20));
+        assert_eq!(rect_of(members[1]), Rect::new(25, 20, 25, 20));
+        assert_eq!(rect_of(monitor), Rect::new(0, 0, 25, 40));
+        assert_eq!(rect_of(wrapped), Rect::new(50, 0, 50, 40));
     }
 
     #[tokio::test]

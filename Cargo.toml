@@ -3,7 +3,7 @@ members = ["renode-ws-api-rs", "renode-tui-wm"]
 
 [package]
 name = "renode-tui"
-version = "0.5.0"
+version = "0.6.0"
 description = "A Renode terminal frontend"
 authors = ["Wojciech Meller <wojmel97@gmail.com>"]
 license = "MIT"

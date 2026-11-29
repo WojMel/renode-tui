@@ -25,5 +25,5 @@
 pub mod manager;
 pub mod tree;
 
-pub use manager::{CloseOutcome, NavDir, Tab, WindowManager};
-pub use tree::{Node, PaneId};
+pub use manager::{CloseOutcome, Focus, NavDir, Tab, WindowManager};
+pub use tree::{GroupId, Node, PaneId};

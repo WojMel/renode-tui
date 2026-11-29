@@ -51,10 +51,13 @@ show full history instantly and closing a pane never drops history.
 Each pane keeps its own scrollback viewport into the shared buffer.
 UART panes also auto-open on the server's `uart-opened` event.
 Key bindings: `Ctrl-B` prefix then `←/→/↑/↓`/`o`/`1`-`9` switches pane/tab
-(tmux-style, so terminals never lose keys), `%`/`"` splits, `x` closes a pane,
-`c`/`&` new/close tab, `p` opens a command palette (fuzzy search over commands
-including UART connect), `u` opens a UART picker (machine → peripheral),
-`Ctrl-B PgUp` enters scrollback mode
+(tmux-style, so terminals never lose keys), `a`/`z` select parent group /
+descend back (split panes show a yellow border when their group is selected),
+`%`/`"` splits, `x` closes a pane (or the whole selected group), `c`/`&`
+new/close tab, `p` opens a command palette (fuzzy search over commands
+including UART connect), `Shift`+arrows moves panes/groups i3-style (swap,
+relocate into nested splits, or bubble out at edges), `Ctrl`+arrows resizes
+borders, `Ctrl-B PgUp` enters scrollback mode
 (`↑↓/PgUp/PgDn` navigate, `q`/`Esc` exits), mouse click focuses and the wheel
 scrolls, keystrokes go straight to the focused terminal
 (xterm sequences: arrows/Home/End, `Ctrl+letter`, F-keys), `Ctrl-C` quits.
