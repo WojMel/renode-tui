@@ -1504,6 +1504,7 @@ dependencies = [
  "crossterm",
  "futures",
  "ratatui",
+ "renode-ws-api-rs",
  "tokio",
 ]
 
