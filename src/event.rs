@@ -27,16 +27,27 @@ pub enum Event {
 }
 
 /// Application events.
-///
-/// You can extend this enum with your own custom events.
 #[derive(Clone, Debug)]
 pub enum AppEvent {
-    /// Increment the counter.
-    Increment,
-    /// Decrement the counter.
-    Decrement,
     /// Quit the application.
     Quit,
+    /// One line of output from the `/monitor` stream.
+    MonitorLine(String),
+    /// One line of output from the `/logs` stream.
+    LogsLine(String),
+    /// The proxy session and streams are ready.
+    Connected {
+        /// Connect generation; stale attempts are ignored.
+        generation: u64,
+        /// Live `/proxy` session.
+        client: renode_ws_api_rs::WsApiClient,
+        /// Sends keystrokes to the `/monitor` stream.
+        monitor_tx: mpsc::UnboundedSender<String>,
+    },
+    /// Connecting failed; carries a human-readable message.
+    ConnectionFailed(String),
+    /// An established stream closed; carries a human-readable message.
+    Disconnected(String),
 }
 
 /// Terminal event handler.
@@ -81,6 +92,19 @@ impl EventHandler {
         // Ignore the result as the reciever cannot be dropped while this struct still has a
         // reference to it
         let _ = self.sender.send(Event::App(app_event));
+    }
+
+    /// Clones the event sender for background tasks.
+    ///
+    /// WS reader tasks use this to push [`AppEvent`]s into the main loop.
+    pub fn sender(&self) -> mpsc::UnboundedSender<Event> {
+        self.sender.clone()
+    }
+}
+
+impl Default for EventHandler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

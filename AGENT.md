@@ -32,17 +32,19 @@ It speaks Renode's [ws-api protocol](https://github.com/antmicro/renode-ws-api) 
 renode-tui/
   src/
     main.rs    # #[tokio::main], ratatui::init(), App::new().run()
-    app.rs     # App state + main loop (currently ratatui template: counter demo)
+    app.rs     # App state machine (Prompt -> Connecting -> Main/Error) + Monitor/Logs pumps
     event.rs   # EventHandler: Tick (30 FPS) + Crossterm + App events via mpsc
-    ui.rs      # impl Widget for &App (currently template placeholder)
+    ui.rs      # impl Widget for &App (connection prompt, Monitor + Logs panes)
   renode-ws-api-rs/  # ws-api client lib (proxy session + monitor/logs streams)
   Cargo.toml / Cargo.lock
   renode/      # SUBMODULE — read-only reference (C# server, TS client, Svelte UI)
   .github/workflows/ci.yml  # cargo fmt --check, clippy, docs
 ```
 
-Current `src/` is still the Ratatui starter template (counter + `q`/`Esc` to quit).
-It is expected to be replaced by real TUI panels.
+`src/` implements the connection prompt plus side-by-side Monitor (interactive)
+and Renode Logs (read-only) panes, backed by `renode-ws-api-rs`.
+Key bindings: `Tab` switches pane, `↑↓/PgUp/PgDn` scrolls, `Enter` sends,
+`Ctrl-C` quits.
 
 ## ws-api protocol reference (reimplement in Rust)
 

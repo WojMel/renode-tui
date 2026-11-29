@@ -3,7 +3,7 @@ members = ["renode-ws-api-rs"]
 
 [package]
 name = "renode-tui"
-version = "0.1.0"
+version = "0.2.0"
 description = "A Renode terminal frontend"
 authors = ["Wojciech Meller <wojmel97@gmail.com>"]
 license = "MIT"
@@ -15,6 +15,7 @@ futures = "0.3.32"
 ratatui = "0.30.2"
 tokio = { version = "1.52.3", features = ["full"] }
 color-eyre = "0.6.5"
+renode-ws-api-rs = { path = "renode-ws-api-rs" }
 
 # Read the optimization guideline for more details: https://ratatui.rs/recipes/apps/release-your-app/#optimizations
 [profile.release]
