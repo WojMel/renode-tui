@@ -1,5 +1,5 @@
 [workspace]
-members = ["renode-ws-api-rs"]
+members = ["renode-ws-api-rs", "renode-tui-wm"]
 
 [package]
 name = "renode-tui"

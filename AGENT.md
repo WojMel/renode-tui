@@ -35,6 +35,7 @@ renode-tui/
     app.rs     # App state machine (Prompt -> Connecting -> Main/Error) + Monitor/Logs pumps
     event.rs   # EventHandler: Tick (30 FPS) + Crossterm + App events via mpsc
     ui.rs      # impl Widget for &App (connection prompt, Monitor + Logs panes)
+  renode-tui-wm/  # tabbed tiling window manager (split tree + tabs + focus)
   renode-ws-api-rs/  # ws-api client lib (proxy session + monitor/logs streams)
   Cargo.toml / Cargo.lock
   renode/      # SUBMODULE — read-only reference (C# server, TS client, Svelte UI)

@@ -1516,6 +1516,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "renode-tui-wm"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+]
+
+[[package]]
 name = "renode-ws-api-rs"
 version = "1.11.0"
 dependencies = [
