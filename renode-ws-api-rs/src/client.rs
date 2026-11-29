@@ -179,6 +179,36 @@ impl WsApiClient {
         serde_json::from_value(data).map_err(Error::Json)
     }
 
+    /// Lists emulation machines.
+    ///
+    /// Mirrors `RenodeProxySession.getMachines` (`exec-renode` with
+    /// `command: "machines"`).
+    pub async fn get_machines(&self) -> Result<Vec<String>> {
+        let data = self
+            .request(
+                "exec-renode",
+                json!({ "command": "machines" }),
+                DEFAULT_TIMEOUT_MS,
+            )
+            .await?;
+        serde_json::from_value(data).map_err(Error::Json)
+    }
+
+    /// Lists UARTs of a machine.
+    ///
+    /// Mirrors `RenodeProxySession.getUarts` (`exec-renode` with
+    /// `command: "uarts"`).
+    pub async fn get_uarts(&self, machine: &str) -> Result<Vec<String>> {
+        let data = self
+            .request(
+                "exec-renode",
+                json!({ "command": "uarts", "args": { "machine": machine } }),
+                DEFAULT_TIMEOUT_MS,
+            )
+            .await?;
+        serde_json::from_value(data).map_err(Error::Json)
+    }
+
     /// Notifies the server of a terminal size change.
     ///
     /// Mirrors `RenodeProxySession.resizeTerminal`

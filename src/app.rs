@@ -5,10 +5,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Direction, Rect};
 use renode_tui_wm::{CloseOutcome, NavDir, PaneId, WindowManager};
-use renode_ws_api_rs::{RawSocket, WsApiClient, open_stream};
+use renode_ws_api_rs::{EventMessage, RawSocket, WsApiClient, open_stream};
 use tokio::sync::mpsc;
 
 use crate::event::{AppEvent, Event, EventHandler};
+use crate::palette::{Command, PaletteState, match_commands};
 
 /// Default server root offered in the connection prompt.
 const DEFAULT_URL: &str = "ws://localhost:21234";
@@ -23,41 +24,53 @@ const WHEEL_LINES: usize = 3;
 const RESIZE_STEP: f32 = 0.05;
 
 /// Kind of terminal pane. Panes are views onto a shared backend of the same
-/// kind; new kinds (UART, CAN, sensors, …) plug in here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// kind; new kinds (CAN, sensors, …) plug in here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PaneKind {
     Monitor,
     Logs,
+    Uart { machine: String, peripheral: String },
 }
 
 impl PaneKind {
     /// Streaming endpoint serving this kind.
-    fn endpoint(self) -> &'static str {
+    fn endpoint(&self) -> String {
         match self {
-            PaneKind::Monitor => "/monitor",
-            PaneKind::Logs => "/logs",
+            PaneKind::Monitor => "/monitor".to_owned(),
+            PaneKind::Logs => "/logs".to_owned(),
+            PaneKind::Uart {
+                machine,
+                peripheral,
+            } => renode_ws_api_rs::uart_endpoint(machine, peripheral),
         }
     }
 
     /// Pane title shown in its border.
-    pub(crate) fn title(self) -> &'static str {
+    pub(crate) fn title(&self) -> String {
         match self {
-            PaneKind::Monitor => " Monitor ",
-            PaneKind::Logs => " Renode Logs ",
+            PaneKind::Monitor => " Monitor ".to_owned(),
+            PaneKind::Logs => " Renode Logs ".to_owned(),
+            PaneKind::Uart {
+                machine,
+                peripheral,
+            } => {
+                format!(" {machine}/{peripheral} ")
+            }
         }
     }
 
     /// Short name for the status bar.
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) fn name(&self) -> String {
         match self {
-            PaneKind::Monitor => "Monitor",
-            PaneKind::Logs => "Logs",
+            PaneKind::Monitor => "Monitor".to_owned(),
+            PaneKind::Logs => "Logs".to_owned(),
+            PaneKind::Uart { peripheral, .. } => peripheral.clone(),
         }
     }
 
     /// Whether keystrokes are forwarded to the remote end.
-    pub(crate) fn is_interactive(self) -> bool {
-        matches!(self, PaneKind::Monitor)
+    pub(crate) fn is_interactive(&self) -> bool {
+        !matches!(self, PaneKind::Logs)
     }
 }
 
@@ -84,10 +97,30 @@ impl Backend {
 /// One pane: a view onto a shared backend with its own scrollback offset.
 /// `0` follows live output; anything else pins the view while new output
 /// keeps accumulating behind it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PaneView {
     pub(crate) kind: PaneKind,
     pub(crate) view_offset: usize,
+}
+
+/// What the picker is currently selecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PickerFlow {
+    /// First step: pick a machine.
+    Machine,
+    /// Second step: pick a UART of the machine.
+    Uart { machine: String },
+}
+
+/// A simple popup list to pick one item (machine, UART, …).
+#[derive(Debug, Clone)]
+pub struct Picker {
+    pub title: String,
+    pub items: Vec<String>,
+    pub selected: usize,
+    /// Whether the options finished loading (`false` shows a spinner).
+    /// An empty loaded list means "nothing to pick" rather than loading.
+    pub loaded: bool,
 }
 
 /// Top-level UI state.
@@ -134,6 +167,12 @@ pub struct App {
     /// Keyboard scrollback mode (entered with `Ctrl-B PgUp`): navigation
     /// keys scroll the focused pane instead of reaching the terminal.
     pub scroll_mode: bool,
+    /// Popup picker (machine/UART selection); captures keys while open.
+    pub picker: Option<Picker>,
+    /// What the picker is selecting; `None` when closed.
+    pub(crate) picker_flow: Option<PickerFlow>,
+    /// Command palette; captures keys while open.
+    pub palette: Option<PaletteState>,
     /// `Ctrl-B` prefix armed: the next key selects a tmux-style command.
     pub prefix_pending: bool,
     /// Last rendered terminal area, used for mouse hit-testing.
@@ -160,12 +199,24 @@ impl Default for App {
             backends: HashMap::new(),
             tab_seq: 1,
             scroll_mode: false,
+            picker: None,
+            picker_flow: None,
+            palette: None,
             prefix_pending: false,
             last_area: Rect::default(),
             client: None,
             events: EventHandler::new(),
         }
     }
+}
+
+/// `uart-opened` event payload (`renode/ws-api/ts/src/events.ts`).
+#[derive(Debug, serde::Deserialize)]
+struct UartOpenedArgs {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "machineName")]
+    machine_name: String,
 }
 
 fn nonzero(value: u16) -> NonZeroU16 {
@@ -260,7 +311,7 @@ impl App {
         // Largest visible extent per backend kind.
         let mut extents: HashMap<PaneKind, (u16, u16)> = HashMap::new();
         for (id, rect) in self.wm.layout(layout.panes) {
-            if let Some(kind) = self.panes.get(&id).map(|view| view.kind) {
+            if let Some(kind) = self.panes.get(&id).map(|view| view.kind.clone()) {
                 let size = crate::ui::inner_size(rect);
                 extents
                     .entry(kind)
@@ -286,7 +337,7 @@ impl App {
                 let endpoint = kind.endpoint();
                 tokio::spawn(async move {
                     let _ = client
-                        .resize_terminal(endpoint, u32::from(size.0), u32::from(size.1))
+                        .resize_terminal(&endpoint, u32::from(size.0), u32::from(size.1))
                         .await;
                 });
             }
@@ -333,6 +384,9 @@ impl App {
                 self.backends.clear();
                 self.prefix_pending = false;
                 self.scroll_mode = false;
+                self.picker = None;
+                self.picker_flow = None;
+                self.palette = None;
                 self.tab_seq = 1;
                 self.screen = Screen::Main;
                 self.backends
@@ -362,9 +416,39 @@ impl App {
                     self.backends.clear();
                     self.prefix_pending = false;
                     self.scroll_mode = false;
+                    self.picker = None;
+                    self.picker_flow = None;
+                    self.palette = None;
                     self.screen = Screen::Error;
                 }
             }
+            AppEvent::PickerItems(items) => {
+                if self.screen != Screen::Main || self.picker_flow.is_none() {
+                    return;
+                }
+                let title = match &self.picker_flow {
+                    Some(PickerFlow::Machine) => " Select machine ".to_owned(),
+                    Some(PickerFlow::Uart { machine }) => {
+                        format!(" Select UART on {machine} ")
+                    }
+                    None => return,
+                };
+                self.picker = Some(Picker {
+                    title,
+                    items,
+                    selected: 0,
+                    loaded: true,
+                });
+            }
+            AppEvent::BackendReady { kind, tx } => {
+                if self.screen != Screen::Main {
+                    return;
+                }
+                self.backends
+                    .entry(kind)
+                    .or_insert_with(|| Backend::new(tx));
+            }
+            AppEvent::BusEvent(event) => self.handle_bus_event(event),
         }
     }
 
@@ -412,7 +496,14 @@ impl App {
         let kind = self
             .panes
             .get(&target)
-            .map_or(PaneKind::Monitor, |view| view.kind);
+            .map(|view| view.kind.clone())
+            .unwrap_or(PaneKind::Monitor);
+        self.split_with(axis, kind);
+    }
+
+    /// Splits the focused pane, attaching a view of `kind` with full history.
+    fn split_with(&mut self, axis: Direction, kind: PaneKind) {
+        let target = self.wm.focused();
         let id = self.wm.mint_id();
         if self.wm.split_leaf(target, axis, id) {
             self.panes.insert(
@@ -425,7 +516,175 @@ impl App {
         }
     }
 
-    /// Set running to false to quit the application.
+    /// Starts the two-step UART picker (machine, then UART).
+    fn begin_uart_picker(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.picker_flow = Some(PickerFlow::Machine);
+        self.picker = Some(Picker {
+            title: " Select machine ".to_owned(),
+            items: Vec::new(),
+            selected: 0,
+            loaded: false,
+        });
+        let sender = self.events.sender();
+        tokio::spawn(async move {
+            match client.get_machines().await {
+                Ok(machines) => {
+                    let _ = sender.send(Event::App(AppEvent::PickerItems(machines)));
+                }
+                Err(err) => {
+                    let _ = sender.send(Event::App(AppEvent::ConnectionFailed(format!(
+                        "list machines: {err}"
+                    ))));
+                }
+            }
+        });
+    }
+
+    /// Handles keys while the picker popup is open.
+    fn handle_picker_key(&mut self, key_event: KeyEvent) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        match key_event.code {
+            KeyCode::Esc => {
+                self.picker = None;
+                self.picker_flow = None;
+            }
+            KeyCode::Up => {
+                if !picker.items.is_empty() {
+                    picker.selected = picker
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(picker.items.len() - 1);
+                }
+            }
+            KeyCode::Down => {
+                if !picker.items.is_empty() {
+                    picker.selected = (picker.selected + 1) % picker.items.len();
+                }
+            }
+            KeyCode::Enter => self.confirm_picker(),
+            _ => {}
+        }
+    }
+
+    /// Confirms the picker selection, advancing machine → UART → new pane.
+    /// Confirming an empty (but loaded) list backs out of the picker.
+    fn confirm_picker(&mut self) {
+        let (flow, item) = match (&self.picker_flow, &self.picker) {
+            (Some(flow), Some(picker)) if picker.loaded && !picker.items.is_empty() => {
+                (flow.clone(), picker.items[picker.selected].clone())
+            }
+            (Some(_), Some(picker)) if picker.loaded => {
+                // Nothing to pick: back out instead of getting stuck.
+                self.picker = None;
+                self.picker_flow = None;
+                return;
+            }
+            _ => return,
+        };
+        match flow {
+            PickerFlow::Machine => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                self.picker_flow = Some(PickerFlow::Uart {
+                    machine: item.clone(),
+                });
+                self.picker = Some(Picker {
+                    title: format!(" Select UART on {item} "),
+                    items: Vec::new(),
+                    selected: 0,
+                    loaded: false,
+                });
+                let sender = self.events.sender();
+                tokio::spawn(async move {
+                    match client.get_uarts(&item).await {
+                        Ok(uarts) => {
+                            let _ = sender.send(Event::App(AppEvent::PickerItems(uarts)));
+                        }
+                        Err(err) => {
+                            let _ = sender.send(Event::App(AppEvent::ConnectionFailed(format!(
+                                "list UARTs: {err}"
+                            ))));
+                        }
+                    }
+                });
+            }
+            PickerFlow::Uart { machine } => {
+                let peripheral = item;
+                self.picker = None;
+                self.picker_flow = None;
+                self.open_uart_view(machine, peripheral);
+            }
+        }
+    }
+    /// Handles server-sent events from the `/proxy` bus.
+    ///
+    /// `uart-opened` auto-opens a view onto the new UART (like the official
+    /// UI does); everything else is ignored for now.
+    fn handle_bus_event(&mut self, event: EventMessage) {
+        if self.screen != Screen::Main || event.event != "uart-opened" {
+            return;
+        }
+        let args: UartOpenedArgs = match serde_json::from_value(event.data) {
+            Ok(args) => args,
+            Err(_) => return,
+        };
+        if args.name.is_empty() || args.machine_name.is_empty() {
+            return;
+        }
+        // Already connected (e.g. opened via the picker): nothing to do.
+        let kind = PaneKind::Uart {
+            machine: args.machine_name.clone(),
+            peripheral: args.name.clone(),
+        };
+        if self.backends.contains_key(&kind) {
+            return;
+        }
+        self.open_uart_view(args.machine_name, args.name);
+    }
+
+    /// Opens a view onto a UART, connecting its backend on first use.
+    /// A second view onto an already-connected UART shares the backend
+    /// (and its full history) immediately.
+    fn open_uart_view(&mut self, machine: String, peripheral: String) {
+        let kind = PaneKind::Uart {
+            machine,
+            peripheral,
+        };
+        if self.backends.contains_key(&kind) {
+            self.split_with(Direction::Horizontal, kind);
+            return;
+        }
+        self.split_with(Direction::Horizontal, kind.clone());
+        self.spawn_uart_stream(kind);
+    }
+
+    /// Opens a UART stream in the background; the backend (and its pump)
+    /// lands via [`AppEvent::BackendReady`].
+    fn spawn_uart_stream(&self, kind: PaneKind) {
+        let sender = self.events.sender();
+        let url = self.pending_url.clone();
+        tokio::spawn(async move {
+            match open_stream(&url, &kind.endpoint()).await {
+                Ok(socket) => {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tokio::spawn(pump_stream(socket, kind.clone(), rx, sender.clone()));
+                    let _ = sender.send(Event::App(AppEvent::BackendReady { kind, tx }));
+                }
+                Err(err) => {
+                    let _ = sender.send(Event::App(AppEvent::ConnectionFailed(format!(
+                        "open UART: {err}"
+                    ))));
+                }
+            }
+        });
+    }
+
     pub fn quit(&mut self) {
         self.running = false;
     }
@@ -457,6 +716,33 @@ impl App {
         // never lose keys (Tab included) to the app shell.
         if self.scroll_mode {
             self.handle_scroll_mode_key(key_event);
+            return;
+        }
+        // An open palette captures all keys (except the global Ctrl-C).
+        if self.palette.is_some() {
+            // Ctrl-B aborts the palette and arms a fresh prefix instead.
+            if key_event.code == KeyCode::Char('b')
+                && key_event.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                self.palette = None;
+                self.prefix_pending = true;
+                return;
+            }
+            self.handle_palette_key(key_event);
+            return;
+        }
+        // An open picker captures all keys (except the global Ctrl-C).
+        if self.picker_flow.is_some() {
+            // Ctrl-B aborts the picker and arms a fresh prefix instead.
+            if key_event.code == KeyCode::Char('b')
+                && key_event.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                self.picker = None;
+                self.picker_flow = None;
+                self.prefix_pending = true;
+                return;
+            }
+            self.handle_picker_key(key_event);
             return;
         }
         if self.prefix_pending {
@@ -527,8 +813,9 @@ impl App {
         match key_event.code {
             // A second Ctrl-B passes a literal ^B through to the terminal.
             KeyCode::Char('b') if self.is_focused_interactive() => {
-                if let Some(view) = self.panes.get(&self.wm.focused()) {
-                    let kind = view.kind;
+                let focused = self.wm.focused();
+                if let Some(view) = self.panes.get(&focused) {
+                    let kind = view.kind.clone();
                     if let Some(backend) = self.backends.get(&kind) {
                         let _ = backend.tx.send("\x02".to_owned());
                     }
@@ -547,36 +834,21 @@ impl App {
                 self.wm.focus_direction(NavDir::Down);
             }
             // Next pane, cycling through the active tab.
-            KeyCode::Char('o') => {
-                let panes = self.wm.active_tab().panes();
-                if let Some(pos) = panes.iter().position(|id| *id == self.wm.focused()) {
-                    self.wm.focus_pane(panes[(pos + 1) % panes.len()]);
-                }
-            }
+            KeyCode::Char('o') => self.focus_next_pane(),
             // Tabs 1–9.
             KeyCode::Char(c @ '1'..='9') => {
                 self.wm.set_active_tab((c as usize) - ('1' as usize));
             }
             // New tab with a fresh Monitor view.
-            KeyCode::Char('c') => {
-                self.tab_seq += 1;
-                let id = self.wm.new_tab(format!("tab{}", self.tab_seq));
-                self.panes.insert(
-                    id,
-                    PaneView {
-                        kind: PaneKind::Monitor,
-                        view_offset: 0,
-                    },
-                );
-            }
+            KeyCode::Char('c') => self.new_monitor_tab(),
             // Close the active tab.
             KeyCode::Char('&') => {
                 let outcome = self.wm.close_active_tab();
                 self.handle_close_outcome(outcome);
             }
-            // Next / previous tab.
+            // Next / previous tab (`P` is Shift+p).
             KeyCode::Char('n') => self.wm.next_tab(),
-            KeyCode::Char('p') => self.wm.prev_tab(),
+            KeyCode::Char('P') => self.wm.prev_tab(),
             // Split side by side (`%`) or stacked (`"`).
             KeyCode::Char('%') => self.split_focused(Direction::Horizontal),
             KeyCode::Char('"') => self.split_focused(Direction::Vertical),
@@ -585,6 +857,10 @@ impl App {
                 let outcome = self.wm.close_focused();
                 self.handle_close_outcome(outcome);
             }
+            // Open the command palette.
+            KeyCode::Char('p') => {
+                self.palette = Some(PaletteState::default());
+            }
             // tmux-style: enter keyboard scrollback mode for the focused pane.
             KeyCode::PageUp => {
                 self.scroll_mode = true;
@@ -592,6 +868,96 @@ impl App {
             }
             // Esc or anything else just cancels the prefix.
             _ => {}
+        }
+    }
+
+    /// Focuses the next pane, cycling through the active tab.
+    fn focus_next_pane(&mut self) {
+        let panes = self.wm.active_tab().panes();
+        if let Some(pos) = panes.iter().position(|id| *id == self.wm.focused()) {
+            self.wm.focus_pane(panes[(pos + 1) % panes.len()]);
+        }
+    }
+
+    /// Opens a new tab with a fresh Monitor view and focuses it.
+    fn new_monitor_tab(&mut self) {
+        self.tab_seq += 1;
+        let id = self.wm.new_tab(format!("tab{}", self.tab_seq));
+        self.panes.insert(
+            id,
+            PaneView {
+                kind: PaneKind::Monitor,
+                view_offset: 0,
+            },
+        );
+    }
+
+    /// Handles keys while the command palette is open.
+    fn handle_palette_key(&mut self, key_event: KeyEvent) {
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        match key_event.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Enter => self.run_palette_selection(),
+            KeyCode::Up => {
+                let count = match_commands(&palette.query).len();
+                if count > 0 {
+                    palette.selected = palette.selected.checked_sub(1).unwrap_or(count - 1);
+                }
+            }
+            KeyCode::Down => {
+                let count = match_commands(&palette.query).len();
+                if count > 0 {
+                    palette.selected = (palette.selected + 1) % count;
+                }
+            }
+            KeyCode::Backspace => {
+                palette.query.pop();
+                palette.selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key_event.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key_event.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                palette.query.push(c);
+                palette.selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs the selected palette command, if any.
+    fn run_palette_selection(&mut self) {
+        let command = self.palette.as_ref().and_then(|palette| {
+            match_commands(&palette.query)
+                .get(palette.selected)
+                .map(|(command, _)| *command)
+        });
+        self.palette = None;
+        if let Some(command) = command {
+            self.run_command(command);
+        }
+    }
+
+    /// Runs a palette command (also reachable through `Ctrl-B` shortcuts).
+    fn run_command(&mut self, command: Command) {
+        match command {
+            Command::UartConnect => self.begin_uart_picker(),
+            Command::SplitHorizontal => self.split_focused(Direction::Horizontal),
+            Command::SplitVertical => self.split_focused(Direction::Vertical),
+            Command::ClosePane => {
+                let outcome = self.wm.close_focused();
+                self.handle_close_outcome(outcome);
+            }
+            Command::FocusNext => self.focus_next_pane(),
+            Command::NewTab => self.new_monitor_tab(),
+            Command::CloseTab => {
+                let outcome = self.wm.close_active_tab();
+                self.handle_close_outcome(outcome);
+            }
+            Command::NextTab => self.wm.next_tab(),
+            Command::PrevTab => self.wm.prev_tab(),
         }
     }
 
@@ -675,8 +1041,9 @@ impl App {
     }
 
     /// Handles mouse input: click focuses a pane, the wheel scrolls it.
+    /// Ignored while a popup (picker, palette) is open.
     fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.screen != Screen::Main {
+        if self.screen != Screen::Main || self.picker_flow.is_some() || self.palette.is_some() {
             return;
         }
         let panes = crate::ui::main_layout(self.last_area).panes;
@@ -882,7 +1249,21 @@ async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generat
             return;
         }
     };
-    let monitor = match open_stream(&url, PaneKind::Monitor.endpoint()).await {
+    // Forward server-sent events (e.g. `uart-opened`) into the main loop.
+    let mut bus = client.subscribe_events();
+    let bus_sender = sender.clone();
+    tokio::spawn(async move {
+        loop {
+            match bus.recv().await {
+                Ok(event) => {
+                    let _ = bus_sender.send(Event::App(AppEvent::BusEvent(event)));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    let monitor = match open_stream(&url, &PaneKind::Monitor.endpoint()).await {
         Ok(socket) => socket,
         Err(err) => {
             send(AppEvent::ConnectionFailed(format!(
@@ -891,7 +1272,7 @@ async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generat
             return;
         }
     };
-    let logs = match open_stream(&url, PaneKind::Logs.endpoint()).await {
+    let logs = match open_stream(&url, &PaneKind::Logs.endpoint()).await {
         Ok(socket) => socket,
         Err(err) => {
             send(AppEvent::ConnectionFailed(format!(
@@ -932,7 +1313,10 @@ async fn pump_stream(
             incoming = socket.next_text() => {
                 match incoming {
                     Ok(Some(chunk)) => {
-                        let _ = sender.send(Event::App(AppEvent::TermData { backend, chunk }));
+                        let _ = sender.send(Event::App(AppEvent::TermData {
+                            backend: backend.clone(),
+                            chunk,
+                        }));
                     }
                     _ => {
                         let _ = sender.send(Event::App(AppEvent::Disconnected(
@@ -1251,6 +1635,180 @@ mod tests {
             .expect("row like 'line NN'")
             .parse()
             .expect("line number")
+    }
+
+    #[tokio::test]
+    async fn picker_navigates_wraps_and_cancels() {
+        let (mut app, _rx) = two_pane_app();
+        app.picker_flow = Some(PickerFlow::Machine);
+        app.picker = Some(Picker {
+            title: " Select machine ".to_owned(),
+            items: vec!["m1".to_owned(), "m2".to_owned()],
+            selected: 0,
+            loaded: true,
+        });
+
+        // Down wraps around the list.
+        app.handle_key_events(key(KeyCode::Down));
+        app.handle_key_events(key(KeyCode::Down));
+        assert_eq!(app.picker.as_ref().unwrap().selected, 0);
+        app.handle_key_events(key(KeyCode::Up));
+        assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+
+        // Esc closes without side effects.
+        app.handle_key_events(key(KeyCode::Esc));
+        assert!(app.picker.is_none());
+        assert!(app.picker_flow.is_none());
+    }
+
+    #[tokio::test]
+    async fn palette_runs_split_and_uart_needs_a_client() {
+        let (mut app, _rx) = two_pane_app();
+        let panes_before = app.panes.len();
+
+        // Ctrl-B p opens the palette; typing filters it.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('p')));
+        assert!(app.palette.is_some());
+        for c in "split".chars() {
+            app.handle_key_events(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.palette.as_ref().unwrap().query, "split");
+
+        // Enter runs the top match (split) without any network.
+        app.handle_key_events(key(KeyCode::Enter));
+        assert!(app.palette.is_none());
+        assert_eq!(app.panes.len(), panes_before + 1);
+
+        // The UART command without a client opens nothing.
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('p')));
+        for c in "uart".chars() {
+            app.handle_key_events(key(KeyCode::Char(c)));
+        }
+        app.handle_key_events(key(KeyCode::Enter));
+        assert!(app.palette.is_none());
+        assert!(app.picker_flow.is_none());
+    }
+
+    #[tokio::test]
+    async fn uart_confirm_reuses_existing_backend() {
+        let (mut app, _rx) = two_pane_app();
+        let (uart_tx, _uart_rx) = mpsc::unbounded_channel();
+        let uart = PaneKind::Uart {
+            machine: "m".to_owned(),
+            peripheral: "uart0".to_owned(),
+        };
+        app.backends.insert(uart.clone(), Backend::new(uart_tx));
+        let panes_before = app.panes.len();
+
+        app.picker_flow = Some(PickerFlow::Uart {
+            machine: "m".to_owned(),
+        });
+        app.picker = Some(Picker {
+            title: " Select UART on m ".to_owned(),
+            items: vec!["uart0".to_owned()],
+            selected: 0,
+            loaded: true,
+        });
+        app.handle_key_events(key(KeyCode::Enter));
+
+        // Picker closed, no new connection, new view shares the backend.
+        assert!(app.picker.is_none());
+        assert_eq!(app.backends.len(), 3);
+        assert_eq!(app.panes.len(), panes_before + 1);
+        assert!(
+            app.panes.values().any(|view| view.kind == uart),
+            "new view shows the picked UART"
+        );
+    }
+
+    #[tokio::test]
+    async fn picker_enter_on_empty_list_backs_out() {
+        let (mut app, _rx) = two_pane_app();
+        // Loaded but empty (e.g. no machines on the server): Enter must
+        // close the picker instead of leaving the user stuck.
+        app.picker_flow = Some(PickerFlow::Machine);
+        app.picker = Some(Picker {
+            title: " Select machine ".to_owned(),
+            items: Vec::new(),
+            selected: 0,
+            loaded: true,
+        });
+        app.handle_key_events(key(KeyCode::Enter));
+        assert!(app.picker.is_none());
+        assert!(app.picker_flow.is_none());
+
+        // While still loading, Enter is a no-op.
+        app.picker_flow = Some(PickerFlow::Machine);
+        app.picker = Some(Picker {
+            title: " Select machine ".to_owned(),
+            items: Vec::new(),
+            selected: 0,
+            loaded: false,
+        });
+        app.handle_key_events(key(KeyCode::Enter));
+        assert!(app.picker.is_some());
+    }
+
+    #[tokio::test]
+    async fn uart_opened_event_auto_opens_view() {
+        let (mut app, _rx) = two_pane_app();
+        let panes_before = app.panes.len();
+        app.handle_app_event(AppEvent::BusEvent(EventMessage {
+            version: "1.11.0".to_owned(),
+            event: "uart-opened".to_owned(),
+            data: serde_json::json!({ "name": "uart0", "machineName": "m" }),
+        }));
+        // A new view appears immediately; the backend connects async.
+        assert_eq!(app.panes.len(), panes_before + 1);
+        assert!(
+            app.panes.values().any(|view| view.kind
+                == PaneKind::Uart {
+                    machine: "m".to_owned(),
+                    peripheral: "uart0".to_owned()
+                }),
+            "auto-opened UART view exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn uart_opened_event_ignored_when_already_connected() {
+        let (mut app, _rx) = two_pane_app();
+        let (uart_tx, _uart_rx) = mpsc::unbounded_channel();
+        app.backends.insert(
+            PaneKind::Uart {
+                machine: "m".to_owned(),
+                peripheral: "uart0".to_owned(),
+            },
+            Backend::new(uart_tx),
+        );
+        let panes_before = app.panes.len();
+        app.handle_app_event(AppEvent::BusEvent(EventMessage {
+            version: "1.11.0".to_owned(),
+            event: "uart-opened".to_owned(),
+            data: serde_json::json!({ "name": "uart0", "machineName": "m" }),
+        }));
+        assert_eq!(app.panes.len(), panes_before);
+    }
+
+    #[tokio::test]
+    async fn uart_opened_event_ignores_garbage() {
+        let (mut app, _rx) = two_pane_app();
+        let panes_before = app.panes.len();
+        // Unknown event.
+        app.handle_app_event(AppEvent::BusEvent(EventMessage {
+            version: "1.11.0".to_owned(),
+            event: "something-else".to_owned(),
+            data: serde_json::json!({}),
+        }));
+        // Missing fields.
+        app.handle_app_event(AppEvent::BusEvent(EventMessage {
+            version: "1.11.0".to_owned(),
+            event: "uart-opened".to_owned(),
+            data: serde_json::json!({ "name": "uart0" }),
+        }));
+        assert_eq!(app.panes.len(), panes_before);
     }
 
     #[tokio::test]

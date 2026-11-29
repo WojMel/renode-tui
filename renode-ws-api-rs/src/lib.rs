@@ -22,5 +22,5 @@ pub mod version;
 pub use client::WsApiClient;
 pub use error::{Error, Result};
 pub use protocol::EventMessage;
-pub use streaming::{RawSocket, open_logs, open_monitor, open_stream};
+pub use streaming::{RawSocket, open_logs, open_monitor, open_stream, uart_endpoint};
 pub use version::{CLIENT_VERSION, PROTOCOL_VERSION, is_server_compatible};

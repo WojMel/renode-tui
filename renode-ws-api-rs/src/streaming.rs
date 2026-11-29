@@ -6,6 +6,7 @@
 //! `store.svelte.ts` (`openSocket`, `binaryType = 'arraybuffer'`).
 
 use futures_util::{SinkExt, StreamExt};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
@@ -15,6 +16,46 @@ use crate::error::{Error, Result};
 pub const MONITOR_ENDPOINT: &str = "/monitor";
 /// Renode log stream.
 pub const LOGS_ENDPOINT: &str = "/logs";
+
+/// Percent-encoding for single URL path segments, matching JavaScript's
+/// `encodeURIComponent` (which the official UI applies to machine and
+/// peripheral names): everything except `A-Z a-z 0-9 - _ . ! ~ * ' ( )`
+/// is `%XX`-escaped.
+const SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'$')
+    .add(b'%')
+    .add(b'&')
+    .add(b'+')
+    .add(b',')
+    .add(b'/')
+    .add(b':')
+    .add(b';')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>')
+    .add(b'?')
+    .add(b'@')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// Builds a `/uart/{machine}/{peripheral}` endpoint with both segments
+/// percent-encoded like the official UI does (`utils.ts:typeToEndpoint`).
+pub fn uart_endpoint(machine: &str, peripheral: &str) -> String {
+    format!(
+        "/uart/{}/{}",
+        utf8_percent_encode(machine, SEGMENT_ENCODE_SET),
+        utf8_percent_encode(peripheral, SEGMENT_ENCODE_SET)
+    )
+}
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -121,4 +162,25 @@ pub async fn open_monitor(base_url: &str) -> Result<RawSocket> {
 /// See [`open_stream`].
 pub async fn open_logs(base_url: &str) -> Result<RawSocket> {
     open_stream(base_url, LOGS_ENDPOINT).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uart_endpoint_leaves_simple_names_untouched() {
+        assert_eq!(uart_endpoint("machine-0", "uart0"), "/uart/machine-0/uart0");
+    }
+
+    #[test]
+    fn uart_endpoint_escapes_like_encode_uri_component() {
+        // Spaces, slashes and other reserved characters are escaped;
+        // encodeURIComponent survivors (-_.!~*'()) are left alone.
+        assert_eq!(
+            uart_endpoint("my machine", "uart 0/1"),
+            "/uart/my%20machine/uart%200%2F1"
+        );
+        assert_eq!(uart_endpoint("m-0", "a-_.!~*'()b"), "/uart/m-0/a-_.!~*'()b");
+    }
 }

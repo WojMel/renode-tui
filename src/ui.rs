@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Paragraph, Widget, Wrap},
+    widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap},
 };
 
 use crate::app::{App, Screen};
@@ -56,6 +56,7 @@ pub fn inner_size(area: Rect) -> (u16, u16) {
 
 fn render_prompt(app: &mut App, area: Rect, buf: &mut Buffer) {
     let popup = centered(area, 70, 7);
+    Clear.render(popup, buf);
     let block = Block::bordered()
         .title(" Connect to Renode ")
         .title_alignment(Alignment::Center)
@@ -99,6 +100,7 @@ fn render_prompt(app: &mut App, area: Rect, buf: &mut Buffer) {
 
 fn render_connecting(app: &mut App, area: Rect, buf: &mut Buffer) {
     let popup = centered(area, 70, 5);
+    Clear.render(popup, buf);
     let frame = SPINNER[app.spinner % SPINNER.len()];
     let block = Block::bordered()
         .title(" Connecting ")
@@ -122,6 +124,7 @@ fn render_connecting(app: &mut App, area: Rect, buf: &mut Buffer) {
 
 fn render_error(app: &mut App, area: Rect, buf: &mut Buffer) {
     let popup = centered(area, 70, 9);
+    Clear.render(popup, buf);
     let block = Block::bordered()
         .title(" Connection failed ")
         .title_alignment(Alignment::Center)
@@ -147,7 +150,7 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
     let layout = main_layout(area);
     render_tab_bar(app, layout.tabs, buf);
     for (id, rect) in app.wm.cached_layout() {
-        let view = app.panes.get(&id).copied();
+        let view = app.panes.get(&id).cloned();
         let Some(view) = view else {
             // View without content yet: reserve the space.
             render_placeholder(rect, buf);
@@ -166,7 +169,7 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
         let show_cursor = view.view_offset == 0 && app.wm.focused() == id;
         render_terminal(
             backend.parser.screen(),
-            view.kind.title(),
+            &view.kind.title(),
             app.wm.focused() == id,
             view.kind.is_interactive() && show_cursor,
             rect,
@@ -174,9 +177,110 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
         );
     }
     render_status(app, layout.status, buf);
+    if app.picker.is_some() {
+        render_picker(app, area, buf);
+    }
+    if app.palette.is_some() {
+        render_palette(app, area, buf);
+    }
+}
+
+fn render_picker(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let Some(picker) = app.picker.clone() else {
+        return;
+    };
+    let height =
+        (picker.items.len().max(1) + 4).min(area.height.saturating_sub(4).max(5) as usize) as u16;
+    let popup = centered(area, 60, height);
+    Clear.render(popup, buf);
+    let block = Block::bordered()
+        .title(picker.title.as_str())
+        .title_alignment(Alignment::Center)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+
+    if picker.items.is_empty() {
+        let message = if picker.loaded {
+            "nothing here — Enter/Esc to go back"
+        } else {
+            "loading…"
+        };
+        Paragraph::new(message)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::DarkGray))
+            .render(inner, buf);
+        return;
+    }
+    let lines: Vec<Line> = picker
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if index == picker.selected {
+                Line::from(Span::styled(
+                    format!("> {item}"),
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ))
+            } else {
+                Line::from(format!("  {item}"))
+            }
+        })
+        .collect();
+    Paragraph::new(lines).render(inner, buf);
+}
+
+fn render_palette(app: &mut App, area: Rect, buf: &mut Buffer) {
+    use crate::palette::match_commands;
+
+    let Some(palette) = app.palette.clone() else {
+        return;
+    };
+    let matches = match_commands(&palette.query);
+    let shown = matches.len().min(8);
+    let height = (shown + 4).clamp(5, 12) as u16;
+    let popup = centered(area, 70, height);
+    Clear.render(popup, buf);
+    let block = Block::bordered()
+        .title(" Command Palette ")
+        .title_alignment(Alignment::Center)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(inner);
+    let input = Line::from(vec![
+        Span::raw(format!("> {}", palette.query)),
+        Span::styled(" ", Style::default().add_modifier(Modifier::REVERSED)),
+    ]);
+    Paragraph::new(input).render(chunks[0], buf);
+
+    let lines: Vec<Line> = matches
+        .into_iter()
+        .take(8)
+        .enumerate()
+        .map(|(index, (command, _))| {
+            let row = format!("  {}  {}", command.title(), command.hint());
+            if index == palette.selected {
+                Line::from(Span::styled(
+                    row,
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ))
+            } else {
+                Line::from(Span::styled(row, Style::default().fg(Color::DarkGray)))
+            }
+        })
+        .collect();
+    Paragraph::new(lines).render(chunks[1], buf);
 }
 
 fn render_tab_bar(app: &mut App, area: Rect, buf: &mut Buffer) {
+    Clear.render(area, buf);
     let mut spans = Vec::new();
     for (index, tab) in app.wm.tabs().iter().enumerate() {
         let label = format!(" {}:{} ", index + 1, tab.name);
@@ -199,6 +303,7 @@ fn render_tab_bar(app: &mut App, area: Rect, buf: &mut Buffer) {
 }
 
 fn render_placeholder(area: Rect, buf: &mut Buffer) {
+    Clear.render(area, buf);
     let block = Block::bordered()
         .title(" ○ opening… ")
         .border_type(BorderType::Rounded)
@@ -212,14 +317,18 @@ fn render_placeholder(area: Rect, buf: &mut Buffer) {
 }
 
 fn render_status(app: &mut App, area: Rect, buf: &mut Buffer) {
+    Clear.render(area, buf);
     let focus = app
         .panes
         .get(&app.wm.focused())
-        .map_or("…", |view| view.kind.name());
+        .map(|view| view.kind.name())
+        .unwrap_or_else(|| "…".to_owned());
     let hints = if app.scroll_mode {
         "SCROLL: ↑↓/PgUp/PgDn navigate, q/Esc/Enter exits ".to_owned()
     } else if app.prefix_pending {
-        "PREFIX: ←→↑↓ focus, %/\" split, x close, c tab, PgUp scroll, Esc cancels ".to_owned()
+        "PREFIX: ←→↑↓ focus, %/\" split, x close, c tab, p commands, PgUp scroll, Esc cancels "
+            .to_owned()
+            .to_owned()
     } else {
         "Ctrl-B: prefix │ type: terminal │ Ctrl-C: quit ".to_owned()
     };

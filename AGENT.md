@@ -49,11 +49,14 @@ Terminal state lives in shared backends (one connection, parser, and
 scrollback per endpoint kind); panes are views onto a backend, so splits
 show full history instantly and closing a pane never drops history.
 Each pane keeps its own scrollback viewport into the shared buffer.
+UART panes also auto-open on the server's `uart-opened` event.
 Key bindings: `Ctrl-B` prefix then `←/→/↑/↓`/`o`/`1`-`9` switches pane/tab
 (tmux-style, so terminals never lose keys), `%`/`"` splits, `x` closes a pane,
-`c`/`&` new/close tab, `Ctrl-B PgUp` enters scrollback mode
+`c`/`&` new/close tab, `p` opens a command palette (fuzzy search over commands
+including UART connect), `u` opens a UART picker (machine → peripheral),
+`Ctrl-B PgUp` enters scrollback mode
 (`↑↓/PgUp/PgDn` navigate, `q`/`Esc` exits), mouse click focuses and the wheel
-scrolls, keystrokes go straight to the Monitor terminal
+scrolls, keystrokes go straight to the focused terminal
 (xterm sequences: arrows/Home/End, `Ctrl+letter`, F-keys), `Ctrl-C` quits.
 
 ## ws-api protocol reference (reimplement in Rust)

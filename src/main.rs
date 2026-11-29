@@ -4,6 +4,7 @@ use crate::app::App;
 
 pub mod app;
 pub mod event;
+pub mod palette;
 pub mod ui;
 
 #[tokio::main]

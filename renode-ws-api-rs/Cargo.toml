@@ -1,6 +1,6 @@
 [package]
 name = "renode-ws-api-rs"
-version = "1.11.0"
+version = "1.11.1"
 description = "Rust port of Renode's ws-api TypeScript client (proxy session + streaming endpoints)"
 authors = ["Wojciech Meller <wojmel97@gmail.com>"]
 license = "MIT"
@@ -15,6 +15,7 @@ serde_json = { version = "1" }
 semver = { version = "1" }
 thiserror = { version = "2" }
 url = { version = "2" }
+percent-encoding = { version = "2" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

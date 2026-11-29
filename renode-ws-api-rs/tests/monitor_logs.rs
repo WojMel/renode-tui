@@ -147,6 +147,14 @@ async fn monitor_and_logs_against_real_renode() {
     monitor.close().await.expect("close /monitor");
     logs.close().await.expect("close /logs");
 
+    // Discovery actions used by the UART picker.
+    let machines = client.get_machines().await.expect("get_machines");
+    assert!(machines.is_empty(), "fresh server has no machines");
+    assert!(
+        client.get_uarts("no-such-machine").await.is_err(),
+        "unknown machine reports failure"
+    );
+
     client.close();
     server.shutdown().await;
 }

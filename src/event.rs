@@ -1,6 +1,7 @@
 use color_eyre::eyre::OptionExt;
 use crossterm::event::Event as CrosstermEvent;
 use futures::{FutureExt, StreamExt};
+use renode_ws_api_rs::EventMessage;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -51,6 +52,17 @@ pub enum AppEvent {
         /// Sends keystrokes to the `/logs` pump task (unused, kept alive).
         logs_tx: mpsc::UnboundedSender<String>,
     },
+    /// Options for the open picker (machines, UARTs, …).
+    PickerItems(Vec<String>),
+    /// A lazily opened backend stream is ready.
+    BackendReady {
+        /// Backend the stream belongs to.
+        kind: PaneKind,
+        /// Sends keystrokes to the backend's pump task.
+        tx: mpsc::UnboundedSender<String>,
+    },
+    /// A server-sent event (`uart-opened`, …) from the `/proxy` bus.
+    BusEvent(EventMessage),
     /// Connecting failed; carries a human-readable message.
     ConnectionFailed(String),
     /// An established stream closed; carries a human-readable message.
