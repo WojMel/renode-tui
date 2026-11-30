@@ -41,16 +41,12 @@ pub enum AppEvent {
         /// Raw bytes as text (terminal escape sequences included).
         chunk: String,
     },
-    /// The proxy session and both backend streams are ready.
+    /// The proxy session is ready; backend streams open next.
     Connected {
         /// Connect generation; stale attempts are ignored.
         generation: u64,
         /// Live `/proxy` session.
         client: renode_ws_api_rs::WsApiClient,
-        /// Sends keystrokes to the `/monitor` pump task.
-        monitor_tx: mpsc::UnboundedSender<String>,
-        /// Sends keystrokes to the `/logs` pump task (unused, kept alive).
-        logs_tx: mpsc::UnboundedSender<String>,
     },
     /// Options for the open picker (machines, UARTs, …).
     PickerItems(Vec<String>),
@@ -60,6 +56,13 @@ pub enum AppEvent {
         kind: PaneKind,
         /// Sends keystrokes to the backend's pump task.
         tx: mpsc::UnboundedSender<String>,
+    },
+    /// A backend stream dropped (server closed it, e.g. `clear` disposes
+    /// UART connections). The backend keeps its history; a reconnect is
+    /// scheduled with backoff instead of dropping to the error screen.
+    BackendDown {
+        /// Backend that lost its stream.
+        kind: PaneKind,
     },
     /// A server-sent event (`uart-opened`, …) from the `/proxy` bus.
     BusEvent(EventMessage),

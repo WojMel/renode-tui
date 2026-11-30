@@ -50,6 +50,10 @@ scrollback per endpoint kind); panes are views onto a backend, so splits
 show full history instantly and closing a pane never drops history.
 Each pane keeps its own scrollback viewport into the shared buffer.
 UART panes also auto-open on the server's `uart-opened` event.
+A dropped stream (e.g. the server disposes UART connections on `clear`)
+reconnects with backoff instead of dropping to the error screen; only a dead
+`/proxy` session does that. On `clear-command` UART panes close outright
+(their backends are dropped — fresh UARTs auto-open via `uart-opened`).
 Key bindings: `Ctrl-B` prefix then `←/→/↑/↓`/`o`/`1`-`9` switches pane/tab
 (tmux-style, so terminals never lose keys), `a`/`z` select parent group /
 descend back (split panes show a yellow border when their group is selected),

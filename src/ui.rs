@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap},
 };
 
-use crate::app::{App, Screen};
+use crate::app::{App, BackendState, Screen};
 
 /// Braille spinner frames for the connecting screen.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -181,9 +181,13 @@ fn render_main(app: &mut App, area: Rect, buf: &mut Buffer) {
         } else {
             Style::default().fg(Color::DarkGray)
         };
+        let title = match backend.state {
+            BackendState::Live => view.kind.title(),
+            _ => format!("{} (reconnecting…)", view.kind.title().trim()),
+        };
         render_terminal(
             backend.parser.screen(),
-            &view.kind.title(),
+            &title,
             app.wm.focused() == id,
             view.kind.is_interactive() && show_cursor,
             rect,

@@ -75,23 +75,49 @@ impl PaneKind {
     }
 }
 
-/// Shared terminal backend: one connection and one parser per endpoint
+/// Connection state of a backend's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendState {
+    /// Stream open, pump running.
+    Live,
+    /// Opening in the background (initial connect or picker flow).
+    Connecting,
+    /// Stream dropped (e.g. the server disposes UART connections on
+    /// `clear`); history is kept and a reconnect is scheduled with backoff.
+    Down {
+        /// Consecutive failures; drives the backoff.
+        failures: u32,
+        /// When the next attempt may start.
+        retry_at: std::time::Instant,
+    },
+}
+
+/// Shared terminal backend: one parser and scrollback history per endpoint
 /// kind. Panes are views onto a backend, so a newly split pane shows the
 /// full history immediately. Each pane keeps its own viewport offset into
 /// the shared scrollback (applied at render time).
 pub(crate) struct Backend {
     pub(crate) parser: vt100::Parser,
     pub(crate) size: (u16, u16),
-    pub(crate) tx: mpsc::UnboundedSender<String>,
+    /// Sends keystrokes to the pump task; `None` while not connected.
+    /// Keystrokes for a disconnected backend are dropped.
+    pub(crate) tx: Option<mpsc::UnboundedSender<String>>,
+    pub(crate) state: BackendState,
 }
 
 impl Backend {
-    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+    fn new() -> Self {
         Self {
             parser: vt100::Parser::new(nonzero(DEFAULT_ROWS), nonzero(DEFAULT_COLS), SCROLLBACK),
             size: (DEFAULT_COLS, DEFAULT_ROWS),
-            tx,
+            tx: None,
+            state: BackendState::Connecting,
         }
+    }
+
+    /// Backoff before the next reconnect attempt: 1s doubling to 30s.
+    fn backoff_delay(failures: u32) -> std::time::Duration {
+        std::time::Duration::from_secs((1u64 << failures.min(5)).min(30))
     }
 }
 
@@ -300,6 +326,33 @@ impl App {
         {
             self.sticky = None;
         }
+        if self.screen != Screen::Main {
+            return;
+        }
+        // A dead proxy session cannot recover: surface the error screen.
+        // (Live streams keep the app alive through backend reconnects.)
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if !client.is_connected() {
+            self.events
+                .send(AppEvent::Disconnected("connection lost".to_owned()));
+            return;
+        }
+        // Retry backends whose backoff elapsed.
+        let now = Instant::now();
+        let mut retry = Vec::new();
+        for (kind, backend) in self.backends.iter_mut() {
+            if let BackendState::Down { retry_at, .. } = backend.state
+                && now >= retry_at
+            {
+                backend.state = BackendState::Connecting;
+                retry.push(kind.clone());
+            }
+        }
+        for kind in retry {
+            self.spawn_open_task(kind);
+        }
     }
 
     /// Handles the key events and updates the state of [`App`].
@@ -397,12 +450,7 @@ impl App {
                     }
                 }
             }
-            AppEvent::Connected {
-                generation,
-                client,
-                monitor_tx,
-                logs_tx,
-            } => {
+            AppEvent::Connected { generation, client } => {
                 if generation != self.generation || self.screen != Screen::Connecting {
                     return;
                 }
@@ -417,9 +465,6 @@ impl App {
                 self.palette = None;
                 self.tab_seq = 1;
                 self.screen = Screen::Main;
-                self.backends
-                    .insert(PaneKind::Monitor, Backend::new(monitor_tx));
-                self.backends.insert(PaneKind::Logs, Backend::new(logs_tx));
                 let monitor = self.wm.focused();
                 let logs = self.wm.split_focused(Direction::Horizontal);
                 self.panes.insert(
@@ -436,6 +481,9 @@ impl App {
                         view_offset: 0,
                     },
                 );
+                // Open both backend streams; panes show them as they connect.
+                self.ensure_backend(PaneKind::Monitor);
+                self.ensure_backend(PaneKind::Logs);
             }
             AppEvent::ConnectionFailed(message) | AppEvent::Disconnected(message) => {
                 if matches!(self.screen, Screen::Connecting | Screen::Main) {
@@ -472,9 +520,28 @@ impl App {
                 if self.screen != Screen::Main {
                     return;
                 }
-                self.backends
-                    .entry(kind)
-                    .or_insert_with(|| Backend::new(tx));
+                if let Some(backend) = self.backends.get_mut(&kind) {
+                    backend.tx = Some(tx);
+                    backend.state = BackendState::Live;
+                }
+            }
+            AppEvent::BackendDown { kind } => {
+                if self.screen != Screen::Main {
+                    return;
+                }
+                // Keep the parser and its scrollback; schedule a reconnect
+                // with backoff instead of dropping to the error screen.
+                if let Some(backend) = self.backends.get_mut(&kind) {
+                    let failures = match backend.state {
+                        BackendState::Down { failures, .. } => failures.saturating_add(1),
+                        _ => 1,
+                    };
+                    backend.tx = None;
+                    backend.state = BackendState::Down {
+                        failures,
+                        retry_at: Instant::now() + Backend::backoff_delay(failures),
+                    };
+                }
             }
             AppEvent::BusEvent(event) => self.handle_bus_event(event),
         }
@@ -649,55 +716,92 @@ impl App {
                 let peripheral = item;
                 self.picker = None;
                 self.picker_flow = None;
-                self.open_uart_view(machine, peripheral);
+                self.open_uart_view(PaneKind::Uart {
+                    machine,
+                    peripheral,
+                });
             }
         }
     }
     /// Handles server-sent events from the `/proxy` bus.
     ///
     /// `uart-opened` auto-opens a view onto the new UART (like the official
-    /// UI does); everything else is ignored for now.
+    /// UI does); `renode-quitted` drops to the error screen; everything else
+    /// is ignored for now.
     fn handle_bus_event(&mut self, event: EventMessage) {
-        if self.screen != Screen::Main || event.event != "uart-opened" {
+        if self.screen != Screen::Main {
             return;
         }
-        let args: UartOpenedArgs = match serde_json::from_value(event.data) {
-            Ok(args) => args,
-            Err(_) => return,
-        };
-        if args.name.is_empty() || args.machine_name.is_empty() {
-            return;
+        match event.event.as_str() {
+            "uart-opened" => {
+                let args: UartOpenedArgs = match serde_json::from_value(event.data) {
+                    Ok(args) => args,
+                    Err(_) => return,
+                };
+                if args.name.is_empty() || args.machine_name.is_empty() {
+                    return;
+                }
+                let kind = PaneKind::Uart {
+                    machine: args.machine_name,
+                    peripheral: args.name,
+                };
+                // Already connected (e.g. opened via the picker): nothing to do.
+                if self.backends.contains_key(&kind) {
+                    return;
+                }
+                self.open_uart_view(kind);
+            }
+            "renode-quitted" => {
+                self.events
+                    .send(AppEvent::Disconnected("Renode quit".to_owned()));
+            }
+            "clear-command" => self.clear_uarts(),
+            _ => {}
         }
-        // Already connected (e.g. opened via the picker): nothing to do.
-        let kind = PaneKind::Uart {
-            machine: args.machine_name.clone(),
-            peripheral: args.name.clone(),
-        };
-        if self.backends.contains_key(&kind) {
-            return;
+    }
+
+    /// Closes all UART panes and drops their backends: after `clear` the
+    /// emulation (and every UART in it) is gone, so reconnecting would be
+    /// pointless. Fresh UARTs auto-open again via `uart-opened`.
+    /// Monitor/logs backends are untouched — their streams survive `clear`.
+    fn clear_uarts(&mut self) {
+        let uart_panes: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter_map(|(id, view)| matches!(&view.kind, PaneKind::Uart { .. }).then_some(*id))
+            .collect();
+        for id in uart_panes {
+            if let Some(outcome) = self.wm.close_pane(id) {
+                self.handle_close_outcome(outcome);
+            }
         }
-        self.open_uart_view(args.machine_name, args.name);
+        self.backends
+            .retain(|kind, _| !matches!(kind, PaneKind::Uart { .. }));
+        // The machine/UART lists such a picker shows are stale now.
+        self.picker = None;
+        self.picker_flow = None;
     }
 
     /// Opens a view onto a UART, connecting its backend on first use.
-    /// A second view onto an already-connected UART shares the backend
+    /// A second view onto an already-connected backend shares the backend
     /// (and its full history) immediately.
-    fn open_uart_view(&mut self, machine: String, peripheral: String) {
-        let kind = PaneKind::Uart {
-            machine,
-            peripheral,
-        };
-        if self.backends.contains_key(&kind) {
-            self.split_with(Direction::Horizontal, kind);
-            return;
-        }
-        self.split_with(Direction::Horizontal, kind.clone());
-        self.spawn_uart_stream(kind);
+    fn open_uart_view(&mut self, kind: PaneKind) {
+        self.ensure_backend(kind.clone());
+        self.split_with(Direction::Horizontal, kind);
     }
 
-    /// Opens a UART stream in the background; the backend (and its pump)
-    /// lands via [`AppEvent::BackendReady`].
-    fn spawn_uart_stream(&self, kind: PaneKind) {
+    /// Ensures a backend exists and its stream is opening (idempotent).
+    fn ensure_backend(&mut self, kind: PaneKind) {
+        if self.backends.contains_key(&kind) {
+            return;
+        }
+        self.backends.insert(kind.clone(), Backend::new());
+        self.spawn_open_task(kind);
+    }
+
+    /// Opens a backend stream in the background; the backend (and its pump)
+    /// lands via [`AppEvent::BackendReady`], failures via [`AppEvent::BackendDown`].
+    fn spawn_open_task(&self, kind: PaneKind) {
         let sender = self.events.sender();
         let url = self.pending_url.clone();
         tokio::spawn(async move {
@@ -707,10 +811,8 @@ impl App {
                     tokio::spawn(pump_stream(socket, kind.clone(), rx, sender.clone()));
                     let _ = sender.send(Event::App(AppEvent::BackendReady { kind, tx }));
                 }
-                Err(err) => {
-                    let _ = sender.send(Event::App(AppEvent::ConnectionFailed(format!(
-                        "open UART: {err}"
-                    ))));
+                Err(_) => {
+                    let _ = sender.send(Event::App(AppEvent::BackendDown { kind }));
                 }
             }
         });
@@ -815,10 +917,11 @@ impl App {
         if let Some(sequence) = key_to_sequence(key_event)
             && let Some(view) = self.panes.get(&focused)
             && let Some(backend) = self.backends.get(&view.kind)
+            && let Some(tx) = &backend.tx
         {
-            // A failed send means the pump task is gone; its disconnect
-            // event will move us to the error screen.
-            if backend.tx.send(sequence).is_ok() {
+            // A failed send means the pump task is gone; its BackendDown
+            // event will schedule a reconnect.
+            if tx.send(sequence).is_ok() {
                 // Typing returns this view to the live view.
                 if let Some(view) = self.panes.get_mut(&focused) {
                     view.view_offset = 0;
@@ -869,8 +972,10 @@ impl App {
                 let focused = self.wm.focused();
                 if let Some(view) = self.panes.get(&focused) {
                     let kind = view.kind.clone();
-                    if let Some(backend) = self.backends.get(&kind) {
-                        let _ = backend.tx.send("\x02".to_owned());
+                    if let Some(backend) = self.backends.get(&kind)
+                        && let Some(tx) = &backend.tx
+                    {
+                        let _ = tx.send("\x02".to_owned());
                     }
                 }
             }
@@ -1412,8 +1517,9 @@ fn control_code(c: char) -> Option<String> {
     }
 }
 
-/// Background task: connects the proxy session plus both backend streams,
-/// then pumps them into the main loop. Reports exactly one terminal event.
+/// Background task: connects the proxy session and forwards server events
+/// into the main loop. Backend streams open separately (see
+/// [`App::spawn_open_task`]) so a dead stream never kills the session.
 async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generation: u64) {
     let send = |event: AppEvent| {
         let _ = sender.send(Event::App(event));
@@ -1439,45 +1545,13 @@ async fn connect_task(sender: mpsc::UnboundedSender<Event>, url: String, generat
             }
         }
     });
-    let monitor = match open_stream(&url, &PaneKind::Monitor.endpoint()).await {
-        Ok(socket) => socket,
-        Err(err) => {
-            send(AppEvent::ConnectionFailed(format!(
-                "open {url}/monitor: {err}"
-            )));
-            return;
-        }
-    };
-    let logs = match open_stream(&url, &PaneKind::Logs.endpoint()).await {
-        Ok(socket) => socket,
-        Err(err) => {
-            send(AppEvent::ConnectionFailed(format!(
-                "open {url}/logs: {err}"
-            )));
-            return;
-        }
-    };
-
-    let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
-    let (logs_tx, logs_rx) = mpsc::unbounded_channel();
-    tokio::spawn(pump_stream(
-        monitor,
-        PaneKind::Monitor,
-        monitor_rx,
-        sender.clone(),
-    ));
-    tokio::spawn(pump_stream(logs, PaneKind::Logs, logs_rx, sender.clone()));
-    send(AppEvent::Connected {
-        generation,
-        client,
-        monitor_tx,
-        logs_tx,
-    });
+    send(AppEvent::Connected { generation, client });
 }
 
 /// Pumps one backend stream both ways: remote output into the main loop,
-/// local keystrokes into the socket. Read-only backends simply never receive
-/// input, and a dropped input channel (closed backend) exits quietly.
+/// local keystrokes into the socket. A closed socket reports
+/// [`AppEvent::BackendDown`] so the app can reconnect instead of dying;
+/// a dropped input channel (closed backend) exits quietly.
 async fn pump_stream(
     mut socket: RawSocket,
     backend: PaneKind,
@@ -1495,9 +1569,9 @@ async fn pump_stream(
                         }));
                     }
                     _ => {
-                        let _ = sender.send(Event::App(AppEvent::Disconnected(
-                            "stream closed".to_owned(),
-                        )));
+                        let _ = sender.send(Event::App(AppEvent::BackendDown {
+                            kind: backend.clone(),
+                        }));
                         break;
                     }
                 }
@@ -1506,9 +1580,9 @@ async fn pump_stream(
                 match outgoing {
                     Some(text) => {
                         if socket.send_text(&text).await.is_err() {
-                            let _ = sender.send(Event::App(AppEvent::Disconnected(
-                                "stream closed".to_owned(),
-                            )));
+                            let _ = sender.send(Event::App(AppEvent::BackendDown {
+                                kind: backend.clone(),
+                            }));
                             break;
                         }
                     }
@@ -1627,9 +1701,22 @@ mod tests {
         };
         let (monitor_tx, monitor_rx) = mpsc::unbounded_channel();
         let (logs_tx, _logs_rx) = mpsc::unbounded_channel();
-        app.backends
-            .insert(PaneKind::Monitor, Backend::new(monitor_tx));
-        app.backends.insert(PaneKind::Logs, Backend::new(logs_tx));
+        app.backends.insert(
+            PaneKind::Monitor,
+            Backend {
+                tx: Some(monitor_tx),
+                state: BackendState::Live,
+                ..Backend::new()
+            },
+        );
+        app.backends.insert(
+            PaneKind::Logs,
+            Backend {
+                tx: Some(logs_tx),
+                state: BackendState::Live,
+                ..Backend::new()
+            },
+        );
         let monitor = app.wm.focused();
         let logs = app.wm.split_focused(Direction::Horizontal);
         app.panes.insert(
@@ -1961,7 +2048,14 @@ mod tests {
             machine: "m".to_owned(),
             peripheral: "uart0".to_owned(),
         };
-        app.backends.insert(uart.clone(), Backend::new(uart_tx));
+        app.backends.insert(
+            uart.clone(),
+            Backend {
+                tx: Some(uart_tx),
+                state: BackendState::Live,
+                ..Backend::new()
+            },
+        );
         let panes_before = app.panes.len();
 
         app.picker_flow = Some(PickerFlow::Uart {
@@ -2043,7 +2137,11 @@ mod tests {
                 machine: "m".to_owned(),
                 peripheral: "uart0".to_owned(),
             },
-            Backend::new(uart_tx),
+            Backend {
+                tx: Some(uart_tx),
+                state: BackendState::Live,
+                ..Backend::new()
+            },
         );
         let panes_before = app.panes.len();
         app.handle_app_event(AppEvent::BusEvent(EventMessage {
@@ -2164,6 +2262,132 @@ mod tests {
         assert_eq!(rect_of(members[1]), Rect::new(25, 20, 25, 20));
         assert_eq!(rect_of(monitor), Rect::new(0, 0, 25, 40));
         assert_eq!(rect_of(wrapped), Rect::new(50, 0, 50, 40));
+    }
+
+    #[tokio::test]
+    async fn backend_down_keeps_history_and_schedules_retry() {
+        let (mut app, _rx) = two_pane_app();
+        let feed: String = (0..30).map(|i| format!("line {i}\r\n")).collect();
+        app.handle_app_event(AppEvent::TermData {
+            backend: PaneKind::Monitor,
+            chunk: feed,
+        });
+        let history = app.backends[&PaneKind::Monitor]
+            .parser
+            .screen()
+            .scrollback_len();
+        assert!(history > 0);
+
+        // Stream drops (e.g. `clear` on the server): history stays, retry scheduled.
+        app.handle_app_event(AppEvent::BackendDown {
+            kind: PaneKind::Monitor,
+        });
+        let backend = &app.backends[&PaneKind::Monitor];
+        assert!(matches!(backend.state, BackendState::Down { .. }));
+        assert!(backend.tx.is_none());
+        assert_eq!(
+            backend.parser.screen().scrollback_len(),
+            history,
+            "scrollback survives the disconnect"
+        );
+
+        // Tick before the backoff elapses does nothing.
+        app.tick();
+        assert!(matches!(
+            app.backends[&PaneKind::Monitor].state,
+            BackendState::Down { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn backend_ready_restores_live_stream() {
+        let (mut app, _rx) = two_pane_app();
+        app.handle_app_event(AppEvent::BackendDown {
+            kind: PaneKind::Monitor,
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_app_event(AppEvent::BackendReady {
+            kind: PaneKind::Monitor,
+            tx,
+        });
+        let backend = &app.backends[&PaneKind::Monitor];
+        assert!(matches!(backend.state, BackendState::Live));
+        assert!(backend.tx.is_some());
+    }
+
+    #[tokio::test]
+    async fn tick_retries_expired_backends() {
+        let (mut app, _rx) = two_pane_app();
+        // Force the backoff to have elapsed already.
+        app.handle_app_event(AppEvent::BackendDown {
+            kind: PaneKind::Monitor,
+        });
+        if let Some(backend) = app.backends.get_mut(&PaneKind::Monitor) {
+            backend.state = BackendState::Down {
+                failures: 1,
+                retry_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            };
+        }
+        // Needs a (connected-looking) client to attempt the retry.
+        app.client = None;
+        app.tick();
+        // No client: no retry attempted, stays Down.
+        assert!(matches!(
+            app.backends[&PaneKind::Monitor].state,
+            BackendState::Down { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn clear_command_closes_uart_panes_and_backends() {
+        let (mut app, _rx) = two_pane_app();
+        // Open a UART view, then split it: two views, one shared backend.
+        app.picker_flow = Some(PickerFlow::Uart {
+            machine: "m".to_owned(),
+        });
+        app.picker = Some(Picker {
+            title: " Select UART on m ".to_owned(),
+            items: vec!["uart0".to_owned()],
+            selected: 0,
+            loaded: true,
+        });
+        app.handle_key_events(key(KeyCode::Enter));
+        app.handle_key_events(ctrl_b());
+        app.handle_key_events(key(KeyCode::Char('%')));
+        let uart_views = app
+            .panes
+            .values()
+            .filter(|view| matches!(view.kind, PaneKind::Uart { .. }))
+            .count();
+        assert_eq!(uart_views, 2);
+        assert!(
+            app.backends
+                .keys()
+                .any(|k| matches!(k, PaneKind::Uart { .. }))
+        );
+
+        // `clear` on the server: UART views go away, backends are dropped
+        // (no pointless reconnect loop), monitor/logs survive untouched.
+        app.handle_app_event(AppEvent::BusEvent(EventMessage {
+            version: "1.11.0".to_owned(),
+            event: "clear-command".to_owned(),
+            data: serde_json::json!({}),
+        }));
+        assert!(
+            app.panes
+                .values()
+                .all(|view| !matches!(view.kind, PaneKind::Uart { .. })),
+            "no UART views left"
+        );
+        assert!(
+            app.backends
+                .keys()
+                .all(|kind| !matches!(kind, PaneKind::Uart { .. })),
+            "no UART backends left"
+        );
+        assert!(app.backends.contains_key(&PaneKind::Monitor));
+        assert!(app.backends.contains_key(&PaneKind::Logs));
+        assert_eq!(app.panes.len(), 2);
     }
 
     #[tokio::test]

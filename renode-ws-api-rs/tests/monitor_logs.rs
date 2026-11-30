@@ -144,6 +144,16 @@ async fn monitor_and_logs_against_real_renode() {
     // Best effort: the terminal may echo a prompt, but silence is fine too.
     let _ = tokio::time::timeout(Duration::from_secs(5), monitor.next_text()).await;
 
+    // `clear` disposes server-side UART connections, but the proxy session
+    // and the monitor/logs streams must survive it (the TUI reconnects
+    // UART backends instead of dropping to the error screen).
+    let _ = client.exec_monitor(&["clear".to_owned()]).await;
+    assert!(client.is_connected(), "proxy session survives `clear`");
+    monitor
+        .send_text("\n")
+        .await
+        .expect("monitor stream survives `clear`");
+
     monitor.close().await.expect("close /monitor");
     logs.close().await.expect("close /logs");
 

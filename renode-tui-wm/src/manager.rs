@@ -290,6 +290,43 @@ impl WindowManager {
         self.tabs[self.active].root.replace(target, node)
     }
 
+    /// Closes `id` wherever it lives, without changing the active tab.
+    /// Returns the outcome, or `None` when the id is unknown.
+    pub fn close_pane(&mut self, id: PaneId) -> Option<CloseOutcome> {
+        let tab_idx = self.tabs.iter().position(|tab| tab.root.contains(id))?;
+        if self.tabs[tab_idx].root.leaves().len() == 1 {
+            if self.tabs.len() == 1 {
+                let opened = self.mint();
+                self.tabs[tab_idx].root = Node::leaf(opened);
+                self.tabs[tab_idx].focus = Focus::Pane(opened);
+                return Some(CloseOutcome::ReplacedPane { closed: id, opened });
+            }
+            let removed = self.tabs.remove(tab_idx);
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            } else if tab_idx < self.active {
+                self.active -= 1;
+            }
+            return Some(CloseOutcome::ClosedTab {
+                closed: removed.root.leaves(),
+            });
+        }
+        let tab = &mut self.tabs[tab_idx];
+        let root = std::mem::replace(&mut tab.root, Node::leaf(id));
+        tab.root = Node::remove(root, id).expect("pane is present");
+        let hint = self.last_layout.get(&id).copied();
+        tab.focus = match tab.focus {
+            Focus::Pane(focused) if focused == id => {
+                Focus::Pane(nearest_leaf(&tab.root.leaves(), &self.last_layout, hint))
+            }
+            Focus::Group(group) if !tab.root.contains_group(group) => {
+                Focus::Pane(nearest_leaf(&tab.root.leaves(), &self.last_layout, hint))
+            }
+            focus => focus,
+        };
+        Some(CloseOutcome::ClosedPane { closed: id })
+    }
+
     /// Closes the current selection, collapsing the tree around it.
     /// Closing the last pane of a tab closes the tab instead.
     pub fn close_focused(&mut self) -> CloseOutcome {
@@ -724,6 +761,39 @@ mod tests {
             other => panic!("unexpected outcome: {other:?}"),
         }
         assert_eq!(wm.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_pane_anywhere_keeps_active_tab() {
+        let mut wm = manager_with_two_panes();
+        let target = wm.active_tab().panes()[0];
+        wm.new_tab("other".to_owned());
+        assert_eq!(wm.active_index(), 1);
+        // Close a pane in the background tab: active tab untouched.
+        match wm.close_pane(target) {
+            Some(CloseOutcome::ClosedPane { closed }) => assert_eq!(closed, target),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(wm.active_index(), 1);
+        assert_eq!(wm.tabs()[0].panes().len(), 1);
+    }
+
+    #[test]
+    fn close_unknown_pane_is_noop() {
+        let mut wm = manager_with_two_panes();
+        assert_eq!(wm.close_pane(PaneId::new(999)), None);
+        assert_eq!(wm.active_tab().panes().len(), 2);
+    }
+
+    #[test]
+    fn close_last_pane_anywhere_resets() {
+        let mut wm = WindowManager::new();
+        let only = wm.focused();
+        match wm.close_pane(only) {
+            Some(CloseOutcome::ReplacedPane { closed, .. }) => assert_eq!(closed, only),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(wm.active_tab().panes().len(), 1);
     }
 
     #[test]
